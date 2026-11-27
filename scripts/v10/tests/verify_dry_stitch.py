@@ -54,12 +54,25 @@ for k, out_fn in sorted(out_home.items()):
             diffs.append((k, str(a.dtype), str(b.dtype), tuple(a.shape),
                           tuple(b.shape)))
     else:
-        # symlink farm: same shard file (identical inode target)
-        sa = os.path.realpath(os.path.join(SRC, src_fn))
-        sb = os.path.realpath(os.path.join(OUT, out_fn))
-        if sa != sb:
-            n_diff += 1
-            diffs.append((k, "link", "link", sa, sb))
+        out_path = os.path.join(OUT, out_fn)
+        src_path = os.path.join(SRC, src_fn)
+        if os.path.islink(out_path):
+            # symlink farm: must point at the source shard
+            if os.path.realpath(out_path) != os.path.realpath(src_path):
+                n_diff += 1
+                diffs.append((k, "link", "link",
+                              os.path.realpath(src_path),
+                              os.path.realpath(out_path)))
+        else:
+            # real-copied shard (contains layers.45.*): non-MTP keys must
+            # still be BITWISE-equal values through the copy round-trip
+            a = load_file(src_path)[k]
+            b = load_file(out_path)[k]
+            if not (a.dtype == b.dtype and a.shape == b.shape
+                    and torch.equal(a, b)):
+                n_diff += 1
+                diffs.append((k, str(a.dtype), str(b.dtype),
+                              tuple(a.shape), tuple(b.shape)))
 
 print(f"DRYVERIFY mtp_keys={n_real} bitwise_same={n_same} "
       f"diff={n_diff} non45={len(out_home) - n_real}")
