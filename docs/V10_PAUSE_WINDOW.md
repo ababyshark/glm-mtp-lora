@@ -64,8 +64,16 @@ bash /data/v104/glm-mtp-lora/deploy/bench_v105_agentbench.sh
 # 4a. 停服务，释放 0-7 卡
 docker stop glm53-mtp-eval-v105
 # 4b. 续跑（launch 脚本已加 V10_LOAD_CP / V10_LOG 门控；exec 到空转壳容器）
+# 【臂环境缺一不可】launch 默认 MTP_ONLY=1（全参老臂）——我们的跑是 MTP-LoRA
+# 臂，漏 env 会错臂起跑（2026-11-27 实锤：漏臂 env 的 resume 起 MTP_ONLY 模型，
+# fill 结构不匹配直接崩）。原跑日志锚点：mode=native mtp-lora+chain-ce、
+# lr=lora 0.0001、[hqueue] HIT。V10_SKIP=N（N=续跑点步数）必须传——trainer
+# 的 skip 自动推导（L1146）在预跳过（L880）之后执行 = 死代码。
 docker exec -d glm53-train-v104 bash -c "
+  GLM53_V10_MTP_ONLY=0 GLM53_V10_MTP_LORA=1 GLM53_V10_MTP_LORA_LR=1e-4 \
+  GLM53_V10_H_QUEUE=/mnt/cephfs/v104_hqueue \
   V10_LOAD_CP='/data/v104/saves_v104/cp<N>_rank{rank}' \
+  V10_SKIP=<N> \
   V10_LOG=/data/v104/glm-mtp-lora/logs/v104_train_95_resume<N>.log \
   bash /data/v104/glm-mtp-lora/deploy/launch_v104_train_95.sh"
 # 4c. 验证：新日志出现 "loop resumes <N>+1/500"；step N+1 落地后 cce/cacc 看
