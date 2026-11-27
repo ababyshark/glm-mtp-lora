@@ -22,13 +22,22 @@ import os
 import sys
 
 import torch
-import torch_npu  # noqa: F401  # FIRST: aliases torch.cuda -> npu
+import torch_npu  # noqa: F401  # FIRST: registers npu device + ops
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 V10 = os.path.dirname(HERE)
 for p in (V10, HERE):
     if p not in sys.path:
         sys.path.insert(0, p)
+
+# the trainer's init order (v10_trainer L571-574): set_device -> npu_shim.
+# The shim routes torch.cuda.* (incl. the RNG tracker's get/set_rng_state)
+# to npu — WITHOUT it mcore's save_loss_to_tracker / CheckpointFunction die
+# with "Torch not compiled with CUDA enabled" (docker-exec has no entrypoint
+# env; torch_npu does NOT auto-alias in this container).
+torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+from launch_ce_gate import npu_shim  # noqa: E402
+npu_shim()
 
 ARM = (f"recompute={os.environ.get('GLM53_V10_PROBE_RECOMPUTE', 'off')} "
        f"mm={os.environ.get('GLM53_V10_GROUPED_MM', '0')}")
@@ -48,6 +57,11 @@ from v10_mtp import patch_mtp_moe_sp_shard  # noqa: E402
 model, cfg = build_v10_model(vc=dict(TINY_VC), device="npu", mtp=True)
 handled = apply_lora(model, r=8, alpha=16, scope="mtp")
 _seed_params(model, seed=404)
+# mirror the trainer's mtp-lora surface: base frozen, only lora trainable
+# (also satisfies V10GroupedExpertsMM's frozen-routed-experts guard)
+for n_, p_ in model.named_parameters():
+    if "lora_" not in n_:
+        p_.requires_grad_(False)
 n_wrap = patch_mtp_moe_sp_shard(model)
 print(f"[v6] npu dev={torch.npu.current_device()} lora={len(handled)} "
       f"wrap={n_wrap} dtype={next(model.parameters()).dtype}", flush=True)
@@ -55,10 +69,10 @@ print(f"[v6] npu dev={torch.npu.current_device()} lora={len(handled)} "
 B, S = 1, 4096
 V = TINY_VC["vocab_size"]
 dev = f"npu:{torch.npu.current_device()}"
-ids = torch.randint(1, V, (B, S))
-pos = torch.zeros(B, S, dtype=torch.int64)
+ids = torch.randint(1, V, (B, S)).to(dev)
+pos = torch.zeros(B, S, dtype=torch.int64).to(dev)
 labels = torch.roll(ids, -1, dims=1)
-mask = torch.ones(B, 1, S, S, dtype=torch.bool).tril()
+mask = torch.ones(B, 1, S, S, dtype=torch.bool).tril().to(dev)
 out = model(input_ids=ids, position_ids=pos, labels=labels, attention_mask=mask)
 loss = out[0] if isinstance(out, tuple) else out
 val = loss.float().mean()
