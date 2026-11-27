@@ -119,6 +119,11 @@ export GLM53_V10_STREAM_CHUNK=${GLM53_V10_STREAM_CHUNK:-8192}  # segment collaps
 export GLM53_V10_IDX_CHUNK=${GLM53_V10_IDX_CHUNK:-512}     # DSA indexer block (bomb18: 2048 made the recompute einsum [2048,1,32,32768] fp32 = 8.6GiB; 512 -> 2.1GiB)
 export GLM53_V10_KDA_BLOCK=${GLM53_V10_KDA_BLOCK:-64}      # KDA 6-D precompute block
 export GLM53_V10_MOE_CHUNK=${GLM53_V10_MOE_CHUNK:-2048}    # MoE rows/call from the rank's SP shard (x16 gather => routed ~2.1GiB/call)
+# V11 grouped-mm (commit ec84989): the routed experts via npu_grouped_matmul
+# (op fwd + custom dx bwd) — the launch-storm cure, ledger #22's real fix.
+# Tolerance-class (bf16 op vs loop: fwd rel ~5e-3, A/B-gated); routed
+# experts must stay FROZEN (MTP-LoRA — loud guard otherwise).
+export GLM53_V10_GROUPED_MM=${GLM53_V10_GROUPED_MM:-1}     # 1 = fused op; unset/0 + GLM53_V10_GROUPED=1 = pad+bmm; both off = SequentialMLP loop
 export GLM53_V10_TEACHER_OFFLOAD=${GLM53_V10_TEACHER_OFFLOAD:-1}  # chain-phase swap (inert when streaming)
 export GLM53_V10_TEACHER_STREAM=${GLM53_V10_TEACHER_STREAM:-1}    # per-layer weight streaming: fwd peak ~59G -> ~10G
 export V10_OUTPUT_DIR=${V10_OUTPUT_DIR:-$ROOT/saves_v104}
