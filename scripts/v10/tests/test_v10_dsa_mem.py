@@ -224,3 +224,34 @@ def test_memfix_backward_smoke(cpu_env):
     assert attn.q_b_proj.weight.grad is not None
     g = attn.q_b_proj.weight.grad
     assert torch.isfinite(g.float()).all()
+
+
+def test_memfix_grad_bitwise_vs_legacy(cpu_env):
+    """v2 (per-chunk inner checkpoint, default ON): backward through the
+    recomputed kg/vg must produce BIT-IDENTICAL gradients AND outputs to
+    the legacy single-shot code. The checkpoint recomputes the identical
+    gather values and applies the standard autograd backward ops on them
+    — any drift here means the recompute contract is broken.
+    """
+    attn_old, attn_new = _attn_pair()
+    torch.manual_seed(79)
+    base = torch.randn(64, 1, TINY_VC["hidden_size"], dtype=torch.bfloat16)
+    outs, xgrads, pgrads = {}, {}, {}
+    for name, attn in (("old", attn_old), ("new", attn_new)):
+        x = base.clone().requires_grad_(True)
+        os.environ["GLM53_V10_DSA_SPARSE_MIN"] = "1"
+        os.environ["GLM53_V10_ATTN_CHUNK"] = "23"   # ragged chunks
+        out, _ = attn(x)
+        out.float().sum().backward()
+        outs[name] = out.detach()
+        xgrads[name] = x.grad
+        pgrads[name] = attn.q_b_proj.weight.grad
+    assert torch.equal(outs["old"], outs["new"]), \
+        f"fwd drifted: max|d|=" \
+        f"{(outs['old'].float() - outs['new'].float()).abs().max()}"
+    assert torch.equal(xgrads["old"], xgrads["new"]), \
+        f"input grad drifted: max|d|=" \
+        f"{(xgrads['old'].float() - xgrads['new'].float()).abs().max()}"
+    assert torch.equal(pgrads["old"], pgrads["new"]), \
+        f"param grad drifted: max|d|=" \
+        f"{(pgrads['old'].float() - pgrads['new'].float()).abs().max()}"

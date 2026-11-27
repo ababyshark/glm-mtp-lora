@@ -119,3 +119,29 @@ if bad:
     print(f"NPU-AB-FAIL {len(bad)}/{len(results)} cases differ")
     sys.exit(1)
 print(f"NPU-AB-PASS {len(results)}/{len(results)} bitwise identical on NPU")
+
+# v2: gradient bitwise — through the inner checkpoint recompute vs legacy
+gresults = []
+for seed_x in (41, 77):
+    torch.manual_seed(seed_x)
+    base = torch.randn(96, 1, TINY_VC["hidden_size"], dtype=torch.bfloat16,
+                       device=DEV)
+    got = {}
+    for name, attn in (("old", attn_old), ("new", attn_new)):
+        for p in attn.parameters():
+            p.grad = None
+        x = base.clone().requires_grad_(True)
+        os.environ["GLM53_V10_DSA_HSLICE"] = "1"
+        os.environ["GLM53_V10_DSA_SPARSE_MIN"] = "1"
+        os.environ["GLM53_V10_ATTN_CHUNK"] = "23"
+        out, _ = attn(x)
+        out.float().sum().backward()
+        got[name] = (out.detach().cpu(), x.grad.cpu(),
+                     attn.q_b_proj.weight.grad.detach().cpu())
+    ok = all(torch.equal(a, b) for a, b in zip(got["old"], got["new"]))
+    gresults.append(ok)
+    print(f"NPUGRAD seed={seed_x} bitwise:{ok}", flush=True)
+if not all(gresults):
+    print(f"NPU-GRAD-FAIL {gresults}")
+    sys.exit(1)
+print(f"NPU-GRAD-PASS {len(gresults)}/{len(gresults)} grads bitwise on NPU")

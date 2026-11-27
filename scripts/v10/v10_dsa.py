@@ -23,6 +23,7 @@ import math
 import os
 
 import torch
+from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
 from megatron.core import tensor_parallel
 from megatron.core.transformer.module import MegatronModule
@@ -278,6 +279,48 @@ class V10DSAIndexer(MegatronModule):
         return sd
 
 
+def _dsa_sparse_chunk(q_sl, k3, v3, idx, i0, cend, hs, scale, v_dtype, H, vd):
+    """One query-chunk of the V10.5 gathered-sparse DSA path.
+
+    V10.5-memfix-v2 (2026-11-27): called under torch.utils.checkpoint
+    (non-reentrant) per chunk by V10DSAAttention.forward. The einsum
+    backward RETAINS its fp32 kg operand (~1.03G/chunk at CH=512, plus
+    vg ~0.5G) — v1's h-slicing split the transient but NOT the retained
+    total, so the bwd-recompute OOM'd on both machines (58.31G base +
+    retained kg > the 61.27G die; .95 08:30 old code, .96 09:23 v1 at
+    v10_dsa.py:422 with 59.06G + 514MB). Under the checkpoint kg/vg are
+    RECOMPUTED in backward (identical values, standard autograd ops) —
+    bit-identical gradients — and per-chunk retention drops to ~0.5MB.
+    All ops below are byte-identical to the v1 loop body.
+    """
+    sl = slice(i0, cend)
+    ch = cend - i0
+    gidx = torch.cat([idx[:, sl].clamp(min=0),
+                      torch.zeros(1, ch, 1, dtype=idx.dtype,
+                                  device=idx.device)], dim=-1)
+    g0 = gidx[0]                                        # [ch, nk]
+    qf = q_sl[:, 0].permute(1, 0, 2).float()            # [h, ch, dq]
+    nk = g0.shape[-1]
+    scores = torch.empty((H, ch, nk), dtype=torch.float32,
+                         device=qf.device)
+    out_blk = torch.empty((H, ch, vd), dtype=v_dtype, device=qf.device)
+    for h0 in range(0, H, hs):
+        hsl = slice(h0, min(h0 + hs, H))
+        # gather+upcast per head-slice: [hs, ch, nk, qk]
+        kg = k3[hsl, g0].float()
+        scores[hsl] = torch.einsum(
+            'hcd,hcnd->hcn', qf[hsl], kg) * scale
+    # invalid (originally -1) slots: their clamped key 0 participates
+    # with its real score — exactly the dense path's semantics
+    # (scatter-0.0-at-key-0), no extra masking.
+    probs = torch.softmax(scores, dim=-1).to(v_dtype)
+    for h0 in range(0, H, hs):
+        hsl = slice(h0, min(h0 + hs, H))
+        vg = v3[hsl, g0]                                # [hs, ch, nk, vd]
+        out_blk[hsl] = torch.einsum('hcn,hcnd->hcd', probs[hsl], vg)
+    return out_blk
+
+
 class V10DSAAttention(MegatronModule):
     """GLM Flash DSA attention (MLA nope-only, unabsorbed explicit k/v).
 
@@ -401,36 +444,28 @@ class V10DSAAttention(MegatronModule):
             HS = int(os.environ.get("GLM53_V10_DSA_HSLICE", "1"))
             H = k3.shape[0]
             HS = H if HS <= 0 else min(HS, H)
+            # V10.5-memfix-v2: wrap each chunk in a checkpoint — the einsum
+            # backward would otherwise RETAIN the fp32 kg (~1.03G/chunk at
+            # CH=512) + vg (~0.5G), which OOM'd the bwd-recompute (see
+            # _dsa_sparse_chunk docstring).
+            # GLM53_V10_DSA_RECHECKPOINT: 1 = non-reentrant (default),
+            # 2 = reentrant (fallback), 0 = off (v1 behavior).
+            # use_reentrant=False matters under mcore's outer (reentrant)
+            # checkpoint: the fwd runs with grad disabled there and the
+            # reentrant variant would refuse; nr passes through cleanly.
+            RE_CK = os.environ.get("GLM53_V10_DSA_RECHECKPOINT", "1")
+            _nr = RE_CK != "2"
             for i0 in range(0, sq, CH):
                 sl = slice(i0, min(i0 + CH, sq))
-                gidx = torch.cat([idx[:, sl].clamp(min=0),
-                                  torch.zeros(1, sl.stop - sl.start, 1,
-                                              dtype=idx.dtype,
-                                              device=idx.device)], dim=-1)
-                # [ch, n_keys] -> gather [h, ch, n_keys, d]  (h-sliced)
-                g0 = gidx[0]                                   # [ch, nk]
-                ch = sl.stop - sl.start
-                qf = q[sl, 0].permute(1, 0, 2).float()         # [h, ch, dq]
-                nk = g0.shape[-1]
-                scores = torch.empty((H, ch, nk), dtype=torch.float32,
-                                     device=x.device)
-                out_blk = torch.empty((H, ch, self.v_head_dim),
-                                      dtype=v.dtype, device=x.device)
-                for h0 in range(0, H, HS):
-                    hsl = slice(h0, min(h0 + HS, H))
-                    # gather+upcast per head-slice: [hs, ch, nk, qk]
-                    kg = k3[hsl, g0].float()
-                    scores[hsl] = torch.einsum(
-                        'hcd,hcnd->hcn', qf[hsl], kg) * self.softmax_scale
-                # invalid (originally -1) slots: their clamped key 0
-                # participates with its real score — exactly the dense
-                # path's semantics (scatter-0.0-at-key-0), no extra masking.
-                probs = torch.softmax(scores, dim=-1).to(v.dtype)
-                for h0 in range(0, H, HS):
-                    hsl = slice(h0, min(h0 + HS, H))
-                    vg = v3[hsl, g0]                           # [hs, ch, nk, vd]
-                    out_blk[hsl] = torch.einsum('hcn,hcnd->hcd',
-                                                probs[hsl], vg)
+                if RE_CK != "0":
+                    out_blk = _torch_checkpoint(
+                        _dsa_sparse_chunk, q[sl], k3, v3, idx, i0, sl.stop,
+                        HS, self.softmax_scale, v.dtype, H, self.v_head_dim,
+                        use_reentrant=_nr)
+                else:
+                    out_blk = _dsa_sparse_chunk(
+                        q[sl], k3, v3, idx, i0, sl.stop, HS,
+                        self.softmax_scale, v.dtype, H, self.v_head_dim)
                 out[sl] = out_blk.permute(1, 0, 2).reshape(
                     sl.stop - sl.start, self.tp_heads * self.v_head_dim)
             out = out.unsqueeze(1)                             # [sq, 1, H]
