@@ -89,7 +89,12 @@ def build_layer_specs(cfg, vc, num_layers=None):
     moe_mlp = get_moe_module_spec(use_te=False, num_experts=cfg.num_moe_experts,
                                   moe_grouped_gemm=False)
     from v10_grouped_experts import V10GroupedExperts, grouped_enabled
-    if grouped_enabled():
+    from v10_grouped_mm import V10GroupedExpertsMM, mm_enabled
+    if mm_enabled():
+        # V11 fused-op experts (ledger #22's real fix): npu_grouped_matmul
+        # fwd + custom dx bwd. Requires FROZEN routed experts (MTP-LoRA).
+        moe_mlp.keywords["submodules"].experts = V10GroupedExpertsMM
+    elif grouped_enabled():
         # pad+bmm experts (launch-bound fix, ledger #17): drop-in for
         # SequentialMLP — same build call (num_local_experts, config,
         # pg_collection=, name=) and same forward signature.

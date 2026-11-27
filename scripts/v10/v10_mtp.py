@@ -192,7 +192,12 @@ def build_mtp_block_spec(num_experts=288):
     moe = get_moe_module_spec(use_te=False, num_experts=num_experts,
                               moe_grouped_gemm=False)
     from v10_grouped_experts import V10GroupedExperts, grouped_enabled
-    if grouped_enabled():
+    from v10_grouped_mm import V10GroupedExpertsMM, mm_enabled
+    if mm_enabled():
+        # V11 fused-op experts (ledger #22's real fix) — frozen experts
+        # under MTP-LoRA only (dw not implemented on the fused path).
+        moe.keywords["submodules"].experts = V10GroupedExpertsMM
+    elif grouped_enabled():
         # the MTP draft layer is MoE too — same pad+bmm swap (mtp.experts
         # is full-param trainable per the freeze contract)
         moe.keywords["submodules"].experts = V10GroupedExperts
