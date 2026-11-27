@@ -35,6 +35,33 @@ case "$c" in
     tail -n "${1:-8}" "$ROOT/perf/samples.csv" ;;
   serve-health)
     curl -s -o /dev/null -w "health=%{http_code}\n" http://127.0.0.1:8001/health ;;
+  prep-data)
+    # agentbench jsonl = {"messages":[...]} (their unified image accepted it);
+    # the stock vllm CustomDataset demands a "prompt" column. One-way convert
+    # into OUR namespace (their specbench dir stays read-only):
+    python3 <<'EOF'
+import json, os, glob
+SRC = "/mnt/cephfs/hw/zhujieming/specbench/agentbench_data"
+DST = "/data/v104/eval_data"
+os.makedirs(DST, exist_ok=True)
+for f in sorted(glob.glob(f"{SRC}/*.jsonl")):
+    rows, turns = [], set()
+    with open(f) as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            d = json.loads(line)
+            if "prompt" not in d and "messages" in d:
+                turns.add(len(d["messages"]))
+                d["prompt"] = "\n".join(m["content"] for m in d["messages"])
+            rows.append(json.dumps(d, ensure_ascii=False))
+    name = os.path.basename(f)
+    with open(f"{DST}/{name}", "w") as fh:
+        fh.write("\n".join(rows) + "\n")
+    print(f"{name}: {len(rows)} rows, msg-turns={sorted(turns) if turns else 'native-prompt'}")
+EOF
+    echo "Bench input ready: $ROOT/eval_data (V105_DATADIR=$ROOT/eval_data)" ;;
   bench)
     tag="${1:-v105cp30}"
     echo "--- master log:"
@@ -63,6 +90,9 @@ EOF
        /data/v104/glm-mtp-lora/scripts/v10/probe_shared_lora.py $*" ;;
   ps)
     docker ps --format "{{.Names}}\t{{.Status}}" ;;
+  raw)
+    # the ONLY sanctioned escape hatch for ad-hoc commands (no scratch files!)
+    exec bash -c "$*" ;;
   log)
     f="${1:-$TRAIN_LOG}"; k="${2:-5}"
     tail -n "$k" "$ROOT/${f#/data/v104/}" 2>/dev/null || tail -n "$k" "$f" ;;

@@ -544,6 +544,51 @@ batcher 顺序前 500 步精确全覆盖 ✓（150k 窗口池、9.12B token、13
 **结果文件**：/data/v104/eval_results/dspark_result_glm53-mtp-{v105cp30,v105vendor}_*
 （我们前缀，未碰他们 result 目录）；服务日志 /data/v104/eval_logs/。
 
+### 10.5.2 bigcopy 事故与 vendor 一致性修复（2026-11-27 22:40 - 11-28 05:10）
+
+**现象**：cp30 续跑两次点火两次崩（22:44/22:53），fill 在 `up_proj.weight`
+"column" 切片报 `shape [128,4096] invalid for input of size 0`（ranks
+2,3,4,13,14,15）。根因不在 trainer。
+
+**根因链（取证耗时 ~6h，教训密集）**：
+1. 跳板机上 zhujieming 账号下一条 nohup 管道（PPID=1，11/27 22:58:21+8 起）：
+   `ssh -T .96 "tar cf - -C /data/v104 vendor_bf16 data_full128k" |
+   ssh -T .92 "tar xf - -C /data/v104"`，stderr→/tmp/bigcopy.log。启动者为
+   瞬时连接（源端口 60467，办公网 NAT 出口），指纹 = 用户另一 agent 会话
+   （.bash_history 有 __MCP_START__ eval 模式痕迹，非本会话——本会话全程
+   只读 relay，不在场证明完整）。
+2. 22:40s 的更早失败尝试截断了 model-00059（6.35MB 残尸）→ 我们的两次
+   resume 撞上越界读。
+3. bigcopy 经 .57（网段间 NAT 网关）中转 → .92 侧看到源 IP=.57，误导整条
+   侦查线（.57 的 ceph/sutao/claude-agent 生态全查了一遍，均无辜）。
+
+**取证失误三连（记入方法论）**：
+- **时区误读**：.92 系统时区 = UTC。ps 的 etime/lstart 被当作 +8 本地读，
+  把 22:58 误判成 15:09，平白多出 8 小时错误时间线。
+- **tar 恢复源端 mtime**：tar xf 默认恢复归档内文件的原始 mtime →
+  "分片时间线"全是 .96 的旧时间戳，不能当本地写入证据。
+- **NAT 网关追凶**：跨网段流量的源 IP 是网关不是发送者；定位发送者要看
+  端口号在跳板机 ss 表里的匹配（44246 两端吻合 = 铁证）。
+
+**处置（用户令：停掉+查一致性+修复）**：
+1. kill 跳板机 4026618/4026619（管道对）→ .92 侧 tar 749483 随流断死亡 ✓
+2. 一致性审计（deploy/archive/tmp_consistency_audit.sh 思路）：
+   a. .92 全 134 分片 header-vs-size 截断审计 → 仅 model-00031 截断
+   （3.54/4.83GB，kill 时正在写）；
+   b. .92 vs .96 逐文件尺寸对比（135 项）→ 仅 00031 不一致；
+   c. data_full128k 未被碰（bigcopy 未推进到）+ 尺寸全同 ✓
+3. 修复：.92←.96 直连内网单文件重拉（临时名→尺寸→header→md5 双侧一致
+   →原子 mv），10 秒完成（对照 bigcopy 经跳板机 14h 只走完 ~7 分片）。
+
+**后果与时间线**：训练停摆 22:47-05:01（~6.2h）；11/28 05:01+8 以完整臂
+环境四件套（GLM53_V10_MTP_ONLY=0 MTP_LORA=1 MTP_LORA_LR=1e-4
+H_QUEUE=…）+ V10_SKIP=30 + V10_LOAD_CP=cp30 重启；step 31≈05:18，
+cp100≈12:10（自动检查已排 12:20），step 500 ≈ 11/30 ~05:00。
+
+**遗留**：bigcopy 的启动会话身份待用户侧确认（另一 agent 会话或人工命令）；
+若迁移侧仍需重拷 data_full128k，请改用 .92←.96 直连 + rsync 增量（跳板机
+中转实测 9MB/s，直连 ~480MB/s，差 50 倍）。
+
 ### 10.5 128k 时代基线档案（2026-11-27 补账——.96→.92 交接暴露的记录空档）
 
 **背景**：§10.1-10.4 是短序列时代（S≤1024，步时 40-75s）——与 128k 全长
