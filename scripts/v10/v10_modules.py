@@ -14,6 +14,8 @@ Semantics (docs reference ARCHITECTURE_MAPPING.md):
   The module holds fn in fp32 (fill upcasts bf16 -> fp32, value-preserving);
   all gate math runs fp32 (reference line-identical).
 """
+import os
+
 import torch
 
 try:
@@ -127,26 +129,53 @@ class GlmHyperConnectionModule(torch.nn.Module):
         eps = self.norm_eps if eps is None else eps
         return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
 
-    def compute_gates(self, streams):
-        """streams [b,s,n,h] -> (pre [b,s,n], post [b,s,n], comb [b,s,n,n])."""
-        b, s, n, h = streams.shape
+    def compute_gates(self, streams, seq_dim=1):
+        """streams [b,s,n,h] (seq_dim=1) or [s,b,n,h] (seq_dim=0) ->
+        (pre, post, comb) in the SAME layout.
+
+        Every op here is per-position (rmsnorm/linear/softmax/sinkhorn all
+        reduce over dims -1/-2) — so the sequence dim is CHUNKED: at
+        S=131072 the un-chunked path materializes [*, s, n*h] fp32 =
+        12.9GB x ~3 live intermediates = ~39GB/card (the 2026-11-24 131k
+        teacher-fwd OOM site, .95 rank5). Chunks keep the identical math
+        at ~2.4GB transient (GLM53_V10_HC_CHUNK rows). seq_dim=0 is the
+        V10.4 seq-first layer layout (v10_layers) — the gates chunk along
+        dim 0 there; the legacy [b,s] default keeps the old contract.
+        """
+        lead = streams.shape[:2]
+        n, h = streams.shape[2], streams.shape[3]
+        s_len = lead[seq_dim]
         eps = self.eps
-        flat = self._rmsnorm_noweight(streams.flatten(2).float())  # [b,s,n*h]
-        w = torch.nn.functional.linear(flat, self.fn.float())           # [b,s,n^2+2n]
-        pre_w, post_w, comb_w = w.split([n, n, n * n], dim=-1)
         pre_b, post_b, comb_b = self.base.float().split([n, n, n * n], dim=0)
         pre_s, post_s, comb_s = self.scale.float().unbind(0)
+        fn_f = self.fn.float()
+        chunk = int(os.environ.get("GLM53_V10_HC_CHUNK", "8192"))
+        pre_out, post_out, comb_out = [], [], []
+        for i0 in range(0, s_len, chunk):
+            seg = (streams[:, i0:i0 + chunk] if seq_dim == 1
+                   else streams[i0:i0 + chunk])       # [*, ch, n, h]
+            flat = self._rmsnorm_noweight(seg.flatten(2).float())  # [*,ch,n*h]
+            w = torch.nn.functional.linear(flat, fn_f)      # [*,ch,n^2+2n]
+            pre_w, post_w, comb_w = w.split([n, n, n * n], dim=-1)
 
-        pre = torch.sigmoid(pre_w * pre_s + pre_b) + eps
-        post = 2.0 * torch.sigmoid(post_w * post_s + post_b)
-        comb = torch.softmax(comb_w.view(b, s, n, n) * comb_s + comb_b.view(n, n),
-                             dim=-1) + eps
-        # Sinkhorn-Knopp (HF-aligned: column-norm x1 then (row,col) x (iters-1))
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
-        for _ in range(self.iters - 1):
-            comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
+            pre = torch.sigmoid(pre_w * pre_s + pre_b) + eps
+            post = 2.0 * torch.sigmoid(post_w * post_s + post_b)
+            comb = torch.softmax(
+                comb_w.view(*seg.shape[:2], n, n) * comb_s
+                + comb_b.view(n, n), dim=-1) + eps
+            # Sinkhorn-Knopp (HF-aligned: column-norm x1 then (row,col) x
+            # (iters-1)) — the sums are over the n dims of each [*,*,n,n]
+            # position, so chunking is exactly equivalent
             comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
-        return pre, post, comb
+            for _ in range(self.iters - 1):
+                comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
+                comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
+            pre_out.append(pre)
+            post_out.append(post)
+            comb_out.append(comb)
+        return (torch.cat(pre_out, dim=seq_dim),
+                torch.cat(post_out, dim=seq_dim),
+                torch.cat(comb_out, dim=seq_dim))
 
     @staticmethod
     def expand_streams(x_sbh, n):

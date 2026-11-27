@@ -230,3 +230,81 @@ def chunked_topk_kl(main_sharded, draft_sharded, topk=128, chunk=256):
         total = kl.sum() if total is None else total + kl.sum()
         n += kl.numel()
     return total / max(n, 1)
+
+
+def chunked_masked_vocab_ce(logits_sharded, targets, mask=None, chunk=128,
+                            acc_out=None):
+    """V10.4 chain-CE primitive (chenhao kv_sequence alignment, 2026-11-24):
+    masked fp32 full-vocab CE. Returns MEAN over MASKED positions (denominator
+    = mask count — chenhao's masked-CE convention; mask=None → all positions).
+
+    Identical numerics to chunked_full_vocab_ce (_ce_chunk path: differentiable
+    TP-gather + fp32 log_softmax + target gather, NO torch.utils.checkpoint —
+    NPU HCCL recompute poisons grads) with two additions:
+      mask: [S, B] bool (False = excluded from BOTH numerator and denominator)
+      acc_out: optional list — receives per-chunk (correct, n) argmax-accuracy
+        sums vs targets (metrics only, no_grad) for the chain d1..d5 logs.
+    """
+    S = logits_sharded.shape[0]
+    total = None
+    n = 0
+    for s0 in range(0, S, chunk):
+        ls = logits_sharded[s0:s0 + chunk]
+        tg = targets[s0:s0 + chunk]
+        ce = _ce_chunk(ls, tg)                                # [c, B] grad ✓
+        if mask is None:
+            m = torch.ones_like(tg, dtype=torch.bool)
+        else:
+            m = mask[s0:s0 + chunk]
+        total = (ce * m).sum() if total is None \
+            else total + (ce * m).sum()
+        n += int(m.sum())
+        if acc_out is not None:
+            with torch.no_grad():
+                import torch.distributed as dist
+                if dist.is_initialized():
+                    from megatron.core import tensor_parallel
+                    full = tensor_parallel.gather_from_tensor_model_parallel_region(
+                        ls.contiguous()).float()
+                else:
+                    full = ls.contiguous().float()
+                acc_out.append(
+                    (int((full.argmax(-1) == tg).sum()), int(m.sum())))
+    return total / max(n, 1)
+
+
+def chunked_vocab_tv(main_sharded, draft_sharded, mask=None, chunk=128):
+    """V10.4 TV-loss primitive (speculators d_TV, 2026-11-24):
+    d_TV(p, q) = 1 − Σ_v min(p_v, q_v) per position, MEAN over MASKED
+    positions. p = teacher (DETACHED, no grad), q = draft (grad ✓).
+
+    Serving-theory link: speculative acceptance α = Σ_v min(p_v, q_v) —
+    TV is the loss that optimizes the acceptance rate DIRECTLY (CE/KL only
+    bound it via Pinsker). xpress precedent: 0.1·CE + 0.9·TV.
+    Same chunk discipline as chunked_vocab_kl (no torch.utils.checkpoint).
+    main/draft [S, B, V/tp], aligned rows (caller owns any shift/roll)."""
+    S = main_sharded.shape[0]
+    total = None
+    n = 0
+    for s0 in range(0, S, chunk):
+        import torch.distributed as dist
+        if dist.is_initialized():
+            from megatron.core import tensor_parallel
+            m = tensor_parallel.gather_from_tensor_model_parallel_region(
+                main_sharded[s0:s0 + chunk].contiguous()).float().detach()
+            d = tensor_parallel.gather_from_tensor_model_parallel_region(
+                draft_sharded[s0:s0 + chunk].contiguous()).float()
+        else:
+            m = main_sharded[s0:s0 + chunk].contiguous().float().detach()
+            d = draft_sharded[s0:s0 + chunk].contiguous().float()
+        p = torch.softmax(m, dim=-1)
+        q = torch.softmax(d, dim=-1)
+        tv = 1.0 - torch.minimum(p, q).sum(dim=-1)            # [c, B]
+        if mask is None:
+            mk = torch.ones_like(tv, dtype=torch.bool)
+        else:
+            mk = mask[s0:s0 + chunk]
+        total = (tv * mk).sum() if total is None \
+            else total + (tv * mk).sum()
+        n += int(mk.sum())
+    return total / max(n, 1)
