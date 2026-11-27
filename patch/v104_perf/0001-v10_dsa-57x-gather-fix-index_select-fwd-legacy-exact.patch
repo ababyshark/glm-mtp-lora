@@ -1,0 +1,712 @@
+From e2fce5e38d0ffcabeda7e2c9bfd7fd7bffa56ba1 Mon Sep 17 00:00:00 2001
+From: EDY <edy@glm-work.local>
+Date: Fri, 27 Nov 2026 13:31:34 +0800
+Subject: [PATCH] =?UTF-8?q?v10=5Fdsa:=2057x=20gather=20fix=20=E2=80=94=20i?=
+ =?UTF-8?q?ndex=5Fselect=20fwd=20+=20legacy-exact=20index=5Fput=5F=20bwd?=
+ =?UTF-8?q?=20(bitwise-proven=20on=20NPU)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+NPU advanced __getitem__ with an index tensor runs ~1.9GB/s; index_select
+on the flattened view saturates ~145GB/s. Trainer shapes (H=2/nk=2050/
+CH=256): chunk body 571ms -> ~10ms; fwd gather 270.8ms -> 0.9ms; legacy-
+exact backward index_put_ 4.2ms.
+
+Custom autograd.Function: fwd = index_select (bitwise-equal values),
+bwd = index_put_((expanded-arange, expanded-g0), go, accumulate=True) —
+the EXACT op the legacy advanced-indexing backward uses (probe_legacy_
+backward.py C1 maxdiff 0.0), preserving duplicate-index fp32 accumulation
+order bit-for-bit.
+
+Gates: 96 CPU suite 8/9 (dense oracle = pre-existing flaky scatter race,
+flip-flop proven, dense path untouched by this change); .95 NPU A/B
+9/9 fwd bitwise + 2/2 grads bitwise (with checkpoint recompute path).
+Nan-repro: clean in plain/ckpt/nograd-first patterns.
+---
+ scripts/v10/tests/bench_c1_npu.py          |  46 ++++++++
+ scripts/v10/tests/bench_dsa_idxsel.py      |  97 +++++++++++++++++
+ scripts/v10/tests/bench_dsa_matmul.py      | 118 +++++++++++++++++++++
+ scripts/v10/tests/bench_index_put.py       |  43 ++++++++
+ scripts/v10/tests/disect_dsa_ops.py        |  57 ++++++++++
+ scripts/v10/tests/probe_legacy_backward.py |  84 +++++++++++++++
+ scripts/v10/tests/repro_nan_chunk.py       | 102 ++++++++++++++++++
+ scripts/v10/v10_dsa.py                     |  52 ++++++++-
+ 8 files changed, 597 insertions(+), 2 deletions(-)
+ create mode 100644 scripts/v10/tests/bench_c1_npu.py
+ create mode 100644 scripts/v10/tests/bench_dsa_idxsel.py
+ create mode 100644 scripts/v10/tests/bench_dsa_matmul.py
+ create mode 100644 scripts/v10/tests/bench_index_put.py
+ create mode 100644 scripts/v10/tests/disect_dsa_ops.py
+ create mode 100644 scripts/v10/tests/probe_legacy_backward.py
+ create mode 100644 scripts/v10/tests/repro_nan_chunk.py
+
+diff --git a/scripts/v10/tests/bench_c1_npu.py b/scripts/v10/tests/bench_c1_npu.py
+new file mode 100644
+index 0000000..b086722
+--- /dev/null
++++ b/scripts/v10/tests/bench_c1_npu.py
+@@ -0,0 +1,46 @@
++#!/usr/bin/env python3
++"""NPU speed of the C1 legacy-exact backward form (real trainer shapes)."""
++import time
++
++import torch
++
++torch.cuda.is_available = lambda: True
++torch.cuda.current_device = torch.npu.current_device
++
++dev = "npu"
++H, CH, NK, DQ = 2, 256, 2050, 128
++DTYPE = torch.bfloat16
++torch.manual_seed(7)
++S = 131072
++h0, h1 = 0, H
++
++k3 = torch.randn(H, S, DQ, dtype=DTYPE, device=dev)
++g0 = torch.randint(0, S, (CH, NK), device=dev).to(torch.int64)
++go = torch.randn(H, CH, NK, DQ, dtype=DTYPE, device=dev)
++ar = torch.arange(h0, h1, device=dev)
++ii = ar.view(-1, 1, 1).expand(H, CH, NK)
++jj = g0.unsqueeze(0).expand(H, CH, NK)
++
++
++def t(name, fn, n=8):
++    fn()
++    torch.npu.synchronize()
++    t0 = time.time()
++    for _ in range(n):
++        fn()
++    torch.npu.synchronize()
++    print(f"OP {name:40s} {(time.time()-t0)/n*1000:8.1f} ms")
++
++
++t("C1 bwd index_put_ expanded (legacy-exact)",
++  lambda: torch.zeros_like(k3).index_put_(
++      (ii, jj), go, accumulate=True))
++t("C1b bwd index_put_ prealloc (reuse buffer)",
++  lambda: torch.zeros(H, S, DQ, dtype=DTYPE, device=dev).index_put_(
++      (ii, jj), go, accumulate=True))
++idx_flat = (g0.reshape(1, -1) +
++            (torch.arange(H, device=dev) * S).view(-1, 1)).reshape(-1)
++t("C3 bwd index_add flat (non-bitwise ref)",
++  lambda: torch.zeros(H * S, DQ, dtype=DTYPE, device=dev).index_add(
++      0, idx_flat, go.reshape(-1, DQ)))
++print("NPU-BWD-DONE")
+diff --git a/scripts/v10/tests/bench_dsa_idxsel.py b/scripts/v10/tests/bench_dsa_idxsel.py
+new file mode 100644
+index 0000000..9f15864
+--- /dev/null
++++ b/scripts/v10/tests/bench_dsa_idxsel.py
+@@ -0,0 +1,97 @@
++#!/usr/bin/env python3
++"""DSA chunk gather fix: advanced indexing -> flattened index_select.
++
++k3[:, g0] (advanced __getitem__ with a [ch, nk] int64 tensor on dim 1)
++runs at ~1.9GB/s on NPU; the same rows via index_select on the flattened
++[H*S, d] view run at ~145GB/s (76x). Pure data movement, no arithmetic:
++bitwise-identical by construction — this script PROVES it (fwd + grads)
++and measures the end-to-end chunk speedup.
++"""
++import time
++
++import torch
++
++torch.cuda.is_available = lambda: True
++torch.cuda.current_device = torch.npu.current_device
++
++dev = "npu"
++H, CH, NK, DQ, VD = 2, 256, 2050, 128, 128
++DTYPE = torch.bfloat16
++torch.manual_seed(7)
++
++k3 = torch.randn(H, 131072, DQ, dtype=DTYPE, device=dev)      # [h, S, dq]
++v3 = torch.randn(H, 131072, VD, dtype=DTYPE, device=dev)      # [h, S, vd]
++q = torch.randn(CH, 1, H, DQ, dtype=DTYPE, device=dev)
++g0 = torch.randint(0, 131072, (CH, NK), device=dev).to(torch.int64)
++scale = DQ ** -0.5
++S = 131072
++
++
++def gather_slow(t3, idx):
++    """Current trainer code: advanced indexing [h, ch, n, d]."""
++    return t3[:, idx]
++
++
++def gather_fast(t3, idx):
++    """index_select on the flattened [h*S, d] view + h-broadcast offsets."""
++    hoff = (torch.arange(t3.shape[0], device=idx.device)
++            * t3.shape[1]).view(-1, 1, 1)
++    full = (idx.unsqueeze(0) + hoff).reshape(-1)          # [h*ch*nk]
++    return t3.reshape(-1, t3.shape[-1]).index_select(0, full) \
++             .view(t3.shape[0], idx.shape[0], idx.shape[1], t3.shape[-1])
++
++
++def body(q_sl, k3, v3, g0, scale, gather):
++    qf = q_sl[:, 0].permute(1, 0, 2).float()
++    kg = gather(k3, g0).float()
++    scores = torch.matmul(kg, qf.unsqueeze(-1)).squeeze(-1) * scale
++    probs = torch.softmax(scores, dim=-1).to(DTYPE)
++    vg = gather(v3, g0)
++    out = torch.matmul(vg.transpose(-1, -2),
++                       probs.unsqueeze(-1)).squeeze(-1)
++    return out
++
++
++# ---- gather bitwise (the data movement itself) ----
++a, b = gather_slow(k3, g0), gather_fast(k3, g0)
++print("GATHER-BITWISE", "PASS" if torch.equal(a, b) else "FAIL")
++a, b = gather_slow(v3, g0), gather_fast(v3, g0)
++print("VGATHER-BITWISE", "PASS" if torch.equal(a, b) else "FAIL")
++
++
++# ---- chunk bitwise: fwd + grads ----
++grads = {}
++for tag, g in (("slow", gather_slow), ("fast", gather_fast)):
++    qc = q.clone().requires_grad_(True)
++    kc = k3.clone().requires_grad_(True)
++    vc = v3.clone().requires_grad_(True)
++    out = body(qc, kc, vc, g0, scale, g)
++    grads[tag] = (out, qc, kc, vc)
++    out.sum().backward()
++
++ok = torch.equal(grads["slow"][0], grads["fast"][0])
++print("FWD-BITWISE", "PASS" if ok else "FAIL")
++for i, name in ((1, "gq"), (2, "gk"), (3, "gv")):
++    ga, gb = grads["slow"][i].grad, grads["fast"][i].grad
++    ok = torch.equal(ga, gb)
++    print(f"GRAD-{name}-BITWISE", "PASS" if ok else "FAIL",
++          float((ga.float() - gb.float()).abs().max()))
++
++
++# ---- timing ----
++def bench(g, n=8):
++    body(q, k3, v3, g0, scale, g)
++    torch.npu.synchronize()
++    t0 = time.time()
++    for _ in range(n):
++        body(q, k3, v3, g0, scale, g)
++    torch.npu.synchronize()
++    return (time.time() - t0) / n
++
++
++t_s, t_f = bench(gather_slow), bench(gather_fast)
++print(f"CHUNK-TIME slow={t_s*1000:.1f}ms fast={t_f*1000:.1f}ms "
++      f"speedup={t_s/t_f:.1f}x")
++print(f"FWD-PROJ slow={512*t_s*5/60:.1f}min fast={512*t_f*5/60:.2f}min "
++      f"(dsa leg only)")
++print("FIX-DONE")
+diff --git a/scripts/v10/tests/bench_dsa_matmul.py b/scripts/v10/tests/bench_dsa_matmul.py
+new file mode 100644
+index 0000000..e02ccfa
+--- /dev/null
++++ b/scripts/v10/tests/bench_dsa_matmul.py
+@@ -0,0 +1,118 @@
++#!/usr/bin/env python3
++"""DSA chunk-body speedup candidate: einsum -> batched matmul (bitwise A/B).
++
++The hot loop (v10_dsa._dsa_sparse_chunk) spends ~1.36s/chunk on NPU while
++the actual contraction is ~microseconds: the einsum decomposition permutes
++the [H, ch, nk, qk] fp32 operand (537MB at CH=256) repeatedly. The natural
++batched-matmul forms need ZERO layout changes:
++
++  scores = einsum('hcd,hcnd->hcn', qf, kg)  ==  matmul(kg, qf.unsqueeze(-1))
++  out    = einsum('hcn,hcnd->hcd', probs, vg)
++         ==  matmul(vg.transpose(-1, -2), probs.unsqueeze(-1))
++
++This script, on .95's NPU (shapes from the crash forensics: H=2 tp-heads,
++nk=2050, dq=qk=128, vd=128, CH=256):
++  1. times the current body vs the matmul body (per chunk, 8 reps)
++  2. checks fwd outputs + input grads BIT-IDENTICAL between the two
++"""
++import os
++import sys
++import time
++
++import torch
++
++# --- npu_shim (mcore-free standalone; pattern from launch_ce_gate.py) ---
++torch.cuda.is_available = lambda: True
++torch.cuda.current_device = torch.npu.current_device
++torch.version.cuda = "11.8"
++torch.utils.cpp_extension = None
++try:
++    torch._C._jit_set_profiling_executor(False)
++    torch._C._jit_set_profiling_mode(False)
++except Exception:
++    pass
++try:
++    torch._dynamo.config.suppress_errors = True
++except Exception:
++    pass
++
++dev = "npu"
++H, CH, NK, DQ, VD = 2, 256, 2050, 128, 128
++DTYPE = torch.bfloat16
++torch.manual_seed(7)
++
++# operands exactly as the trainer builds them
++k3 = torch.randn(H, 131072, DQ, dtype=DTYPE, device=dev)     # [h, S, qk]
++v3 = torch.randn(H, 131072, VD, dtype=DTYPE, device=dev)     # [h, S, vd]
++q = torch.randn(CH, 1, H, DQ, dtype=DTYPE, device=dev)       # [ch, 1, h, d]
++idx = torch.randint(0, 131072, (1, CH, NK), device=dev).to(torch.int32)
++scale = DQ ** -0.5
++
++
++def body_einsum(q_sl, k3, v3, g0, scale):
++    qf = q_sl[:, 0].permute(1, 0, 2).float()             # [h, ch, d]
++    nk = g0.shape[-1]
++    kg = k3[:, g0].float()                               # [h, ch, n, d]
++    scores = torch.einsum('hcd,hcnd->hcn', qf, kg) * scale
++    probs = torch.softmax(scores, dim=-1).to(DTYPE)
++    vg = v3[:, g0]                                       # [h, ch, n, vd]
++    out = torch.einsum('hcn,hcnd->hcd', probs, vg)
++    return out, kg, vg, probs, scores
++
++
++def body_matmul(q_sl, k3, v3, g0, scale):
++    qf = q_sl[:, 0].permute(1, 0, 2).float()             # [h, ch, d]
++    kg = k3[:, g0].float()                               # [h, ch, n, d]
++    scores = torch.matmul(kg, qf.unsqueeze(-1)).squeeze(-1) * scale
++    probs = torch.softmax(scores, dim=-1).to(DTYPE)
++    vg = v3[:, g0]                                       # [h, ch, n, vd]
++    out = torch.matmul(vg.transpose(-1, -2),
++                       probs.unsqueeze(-1)).squeeze(-1)
++    return out, kg, vg, probs, scores
++
++
++g0 = idx[0]                                              # [ch, nk]
++
++# ---- timing (no grad) ----
++def bench(fn, n=8):
++    out = fn(q, k3, v3, g0, scale)
++    torch.npu.synchronize()
++    t0 = time.time()
++    for _ in range(n):
++        fn(q, k3, v3, g0, scale)
++    torch.npu.synchronize()
++    return (time.time() - t0) / n
++
++
++t_e = bench(body_einsum)
++t_m = bench(body_matmul)
++print(f"CHUNK-TIME einsum={t_e*1000:.1f}ms matmul={t_m*1000:.1f}ms "
++      f"speedup={t_e/t_m:.2f}x")
++
++# per-fwd projection: 512 chunks x K=5 chain steps
++print(f"FWD-PROJ einsum={512*t_e*5/60:.1f}min matmul={512*t_m*5/60:.1f}min")
++
++# ---- bitwise fwd ----
++o_e = body_einsum(q, k3, v3, g0, scale)[0]
++o_m = body_matmul(q, k3, v3, g0, scale)[0]
++same_fwd = torch.equal(o_e, o_m)
++print("FWD-BITWISE", "PASS" if same_fwd else "FAIL",
++      float((o_e.float() - o_m.float()).abs().max()))
++
++# ---- bitwise grads ----
++for tag, fn in (("einsum", body_einsum), ("matmul", body_matmul)):
++    qc = q.clone().requires_grad_(True)
++    kc = k3.clone().requires_grad_(True)
++    vc = v3.clone().requires_grad_(True)
++    out = fn(qc, kc, vc, g0, scale)[0]
++    out.sum().backward()
++    globals()[f"gq_{tag}"] = qc.grad
++    globals()[f"gk_{tag}"] = kc.grad
++    globals()[f"gv_{tag}"] = vc.grad
++
++for name in ("gq", "gk", "gv"):
++    a, b = globals()[f"{name}_einsum"], globals()[f"{name}_matmul"]
++    print(f"GRAD-{name}-BITWISE",
++          "PASS" if torch.equal(a, b) else "FAIL",
++          float((a.float() - b.float()).abs().max()))
++print("BENCH-DONE")
+diff --git a/scripts/v10/tests/bench_index_put.py b/scripts/v10/tests/bench_index_put.py
+new file mode 100644
+index 0000000..3a61a13
+--- /dev/null
++++ b/scripts/v10/tests/bench_index_put.py
+@@ -0,0 +1,43 @@
++#!/usr/bin/env python3
++"""Is index_put_ (the legacy gather-backward op) fast on NPU?"""
++import time
++
++import torch
++
++torch.cuda.is_available = lambda: True
++torch.cuda.current_device = torch.npu.current_device
++
++dev = "npu"
++H, CH, NK, DQ = 2, 256, 2050, 128
++DTYPE = torch.bfloat16
++torch.manual_seed(7)
++S = 131072
++
++k3 = torch.randn(H, S, DQ, dtype=DTYPE, device=dev)
++g0 = torch.randint(0, S, (CH, NK), device=dev).to(torch.int64)
++go = torch.randn(H, CH, NK, DQ, dtype=DTYPE, device=dev)
++
++
++def t(name, fn, n=8):
++    fn()
++    torch.npu.synchronize()
++    t0 = time.time()
++    for _ in range(n):
++        fn()
++    torch.npu.synchronize()
++    print(f"OP {name:34s} {(time.time()-t0)/n*1000:8.1f} ms")
++
++
++t("fwd gather slow (advanced idx)",
++  lambda: k3[:, g0])
++t("fwd gather fast (index_select)",
++  lambda: k3.reshape(-1, DQ).index_select(
++      0, (g0.reshape(1, -1) +
++          (torch.arange(H, device=dev)*S).view(-1, 1)).reshape(-1)))
++t("bwd index_put_ accumulate (h0:h1, g0)",
++  lambda: torch.zeros_like(k3).index_put_(
++      (slice(0, H), g0), go, accumulate=True))
++t("bwd index_add flat",
++  lambda: torch.zeros(H*S, DQ, dtype=DTYPE, device=dev).index_add(
++      0, g0.reshape(-1), go.reshape(-1, DQ)))
++print("IPUT-DONE")
+diff --git a/scripts/v10/tests/disect_dsa_ops.py b/scripts/v10/tests/disect_dsa_ops.py
+new file mode 100644
+index 0000000..20645a7
+--- /dev/null
++++ b/scripts/v10/tests/disect_dsa_ops.py
+@@ -0,0 +1,57 @@
++#!/usr/bin/env python3
++"""Op-by-op dissection of the DSA chunk body (find the 557ms owner)."""
++import time
++
++import torch
++
++torch.cuda.is_available = lambda: True
++torch.cuda.current_device = torch.npu.current_device
++
++dev = "npu"
++H, CH, NK, DQ, VD = 2, 256, 2050, 128, 128
++DTYPE = torch.bfloat16
++torch.manual_seed(7)
++
++k3 = torch.randn(H, 131072, DQ, dtype=DTYPE, device=dev)
++v3 = torch.randn(H, 131072, VD, dtype=DTYPE, device=dev)
++qf = torch.randn(H, CH, DQ, dtype=torch.float32, device=dev)
++g0 = torch.randint(0, 131072, (CH, NK), device=dev).to(torch.int64)
++scale = DQ ** -0.5
++
++
++def t(name, fn, n=8):
++    fn()
++    torch.npu.synchronize()
++    t0 = time.time()
++    for _ in range(n):
++        fn()
++    torch.npu.synchronize()
++    ms = (time.time() - t0) / n * 1000
++    print(f"OP {name:28s} {ms:8.1f} ms")
++    return ms
++
++
++tot = 0
++tot += t("gather kg (bf16 idx)", lambda: k3[:, g0])
++kg = k3[:, g0]
++tot += t("cast kg -> fp32", lambda: kg.float())
++kgf = kg.float()
++tot += t("matmul scores", lambda: torch.matmul(kgf, qf.unsqueeze(-1)))
++sc = torch.matmul(kgf, qf.unsqueeze(-1)).squeeze(-1)
++tot += t("softmax fp32", lambda: torch.softmax(sc, dim=-1))
++probs = torch.softmax(sc, dim=-1).to(DTYPE)
++tot += t("gather vg (bf16)", lambda: v3[:, g0])
++vg = v3[:, g0]
++tot += t("cast vg -> fp32", lambda: vg.float())
++vgf = vg.float()
++tot += t("matmul out", lambda: torch.matmul(vgf.transpose(-1, -2),
++                                            probs.unsqueeze(-1)))
++# variants
++tot2 = 0
++tot2 += t("VAR gather idx_select flat",
++          lambda: k3.reshape(-1, DQ)[g0.reshape(-1)].view(H, CH, NK, DQ)
++          if False else k3[0][g0])
++tot2 += t("VAR contiguous softmax",
++          lambda: torch.softmax(sc.contiguous(), dim=-1))
++print(f"TOTAL-CORE {tot:.1f} ms (variants {tot2:.1f})")
++print("DISECT-DONE")
+diff --git a/scripts/v10/tests/probe_legacy_backward.py b/scripts/v10/tests/probe_legacy_backward.py
+new file mode 100644
+index 0000000..40b4d34
+--- /dev/null
++++ b/scripts/v10/tests/probe_legacy_backward.py
+@@ -0,0 +1,84 @@
++#!/usr/bin/env python3
++"""Find the EXACT backward op the legacy t3[hsl, g0] uses, on CPU.
++
++t3[hsl, g0] = MIXED basic(slice)+advanced(tensor) indexing. The autograd
++backward for it is some scatter-accumulate. We probe candidates bitwise
++against the real autograd grad on a duplicate-heavy case.
++"""
++import torch
++
++torch.manual_seed(11)
++H, S, D = 3, 50, 8
++CH, NK = 6, 12
++h0, h1 = 1, 3                      # hs=2
++
++k3 = torch.randn(H, S, D, requires_grad=True)
++# duplicate-heavy: indices in [10, 30), lots of repeats
++g0 = torch.randint(10, 30, (CH, NK))
++
++# ---- legacy: the trainer's exact expression ----
++go = torch.randn(h1 - h0, CH, NK, D)
++kg = k3[h0:h1, g0]
++(kg * go).sum().backward()
++ref = k3.grad.clone()
++print("ref grad norm", float(ref.float().abs().sum()), "dup? ",
++      ref[:, 10:30].abs().sum().item() > 0)
++
++
++def probe(name, mk):
++    k = torch.randn(H, S, D)
++    g = mk(k)
++    same = torch.equal(g, ref)
++    md = float((g - ref).abs().max())
++    print(f"CAND {name:44s} {'PASS' if same else 'FAIL'} maxdiff={md:.3e}")
++
++
++# C1: expanded-arange index_put_ (mixed-index canonical form)
++def c1(k):
++    g = torch.zeros_like(k)
++    ar = torch.arange(h0, h1)
++    ii = ar.view(-1, 1, 1).expand(h1 - h0, CH, NK)
++    jj = g0.unsqueeze(0).expand(h1 - h0, CH, NK)
++    g.index_put_((ii, jj), go, accumulate=True)
++    return g
++
++
++# C2: index_put_ per-head (one call per h)
++def c2(k):
++    g = torch.zeros_like(k)
++    for hh in range(h0, h1):
++        g.index_put_((torch.full_like(g0, hh),), go[hh - h0], accumulate=True)
++    return g
++
++
++# C3: flat index_add on [H*S, D]
++def c3(k):
++    g = torch.zeros(H * S, D)
++    idx = (g0.reshape(1, -1) +
++           (torch.arange(h0, h1) * S).view(-1, 1)).reshape(-1)
++    g.index_add(0, idx, go.reshape(-1, D))
++    return g.view(H, S, D)
++
++
++# C4: index_put_ flat (index_add's sibling, flat form)
++def c4(k):
++    g = torch.zeros(H * S, D)
++    idx = (g0.reshape(1, -1) +
++           (torch.arange(h0, h1) * S).view(-1, 1)).reshape(-1)
++    g.index_put_((idx,), go.reshape(-1, D), accumulate=True)
++    return g.view(H, S, D)
++
++
++# C5: slice-form setitem accumulate (g[h0:h1, g0] += go) — semantics probe
++def c5(k):
++    g = torch.zeros_like(k)
++    g[h0:h1, g0] += go
++    return g
++
++
++probe("C1 index_put_ expanded-arange", c1)
++probe("C2 index_put_ per-head loop", c2)
++probe("C3 index_add flat", c3)
++probe("C4 index_put_ flat", c4)
++probe("C5 g[h0:h1,g0] += go", c5)
++print("PROBE-DONE")
+diff --git a/scripts/v10/tests/repro_nan_chunk.py b/scripts/v10/tests/repro_nan_chunk.py
+new file mode 100644
+index 0000000..a2aeb9a
+--- /dev/null
++++ b/scripts/v10/tests/repro_nan_chunk.py
+@@ -0,0 +1,102 @@
++#!/usr/bin/env python3
++"""Minimal repro: chunk body + custom Function + checkpoint -> NaN?"""
++import torch
++
++H, CH, NK, DQ, VD = 2, 64, 2050, 128, 128
++S = 4096
++DTYPE = torch.bfloat16
++torch.manual_seed(3)
++
++
++class _IdxSelGatherKV(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, t3, g0, h0, h1):
++        S_ = t3.shape[1]
++        hoff = torch.arange(h0, h1, device=g0.device) * S_
++        idx = (g0.reshape(1, -1) + hoff.view(-1, 1)).reshape(-1)
++        out = t3.reshape(-1, t3.shape[-1]).index_select(0, idx) \
++                 .view(h1 - h0, g0.shape[0], g0.shape[1], t3.shape[-1])
++        ctx.save_for_backward(g0)
++        ctx.dims = (h0, h1, tuple(t3.shape))
++        return out
++
++    @staticmethod
++    def backward(ctx, go):
++        g0, = ctx.saved_tensors
++        h0, h1, tshape = ctx.dims
++        g = torch.zeros(tshape, dtype=go.dtype, device=go.device)
++        ar = torch.arange(h0, h1, device=g0.device)
++        ii = ar.view(-1, 1, 1).expand(go.shape[0], go.shape[1],
++                                      go.shape[2])
++        jj = g0.unsqueeze(0).expand(go.shape[0], go.shape[1], go.shape[2])
++        g.index_put_((ii, jj), go, accumulate=True)
++        return g, None, None, None
++
++
++def _fast(t3, g0, hsl):
++    return _IdxSelGatherKV.apply(t3, g0, hsl.start, hsl.stop)
++
++
++def chunk(q_sl, k3, v3, idx, i0, cend, hs, scale, v_dtype):
++    sl = slice(i0, cend)
++    ch = cend - i0
++    gidx = torch.cat([idx[:, sl].clamp(min=0),
++                      torch.zeros(1, ch, 1, dtype=idx.dtype,
++                                  device=idx.device)], dim=-1)
++    g0 = gidx[0]
++    qf = q_sl[:, 0].permute(1, 0, 2).float()
++    H = k3.shape[0]
++    nk = g0.shape[-1]
++    scores = torch.empty((H, ch, nk), dtype=torch.float32,
++                         device=qf.device)
++    out_blk = torch.empty((H, ch, k3.shape[-1] if v3 is k3 else VD),
++                          dtype=v_dtype, device=qf.device)
++    for h0 in range(0, H, hs):
++        hsl = slice(h0, min(h0 + hs, H))
++        kg = _fast(k3, g0, hsl).float()
++        scores[hsl] = torch.einsum('hcd,hcnd->hcn', qf[hsl], kg) * scale
++    probs = torch.softmax(scores, dim=-1).to(v_dtype)
++    for h0 in range(0, H, hs):
++        hsl = slice(h0, min(h0 + hs, H))
++        vg = _fast(v3, g0, hsl)
++        out_blk[hsl] = torch.einsum('hcn,hcnd->hcd', probs[hsl], vg)
++    return out_blk
++
++
++# ---- plain grad path ----
++k3 = torch.randn(H, S, DQ, dtype=DTYPE, requires_grad=True)
++v3 = torch.randn(H, S, VD, dtype=DTYPE, requires_grad=True)
++q = torch.randn(CH, 1, H, DQ, dtype=DTYPE, requires_grad=True)
++idx = torch.randint(0, S, (1, CH, NK - 1)).to(torch.int32)
++out = chunk(q, k3, v3, idx, 0, CH, 1, DQ ** -0.5, DTYPE)
++out.sum().backward()
++print("PLAIN gk nan?", torch.isnan(k3.grad).any().item(),
++      "gv nan?", torch.isnan(v3.grad).any().item(),
++      "gq nan?", torch.isnan(q.grad).any().item())
++
++# ---- checkpointed path (non-reentrant, like v2) ----
++k3c = k3.detach().clone().requires_grad_(True)
++v3c = v3.detach().clone().requires_grad_(True)
++qc = q.detach().clone().requires_grad_(True)
++outc = torch.utils.checkpoint.checkpoint(
++    chunk, qc, k3c, v3c, idx, 0, CH, 1, DQ ** -0.5, DTYPE,
++    use_reentrant=False)
++outc.sum().backward()
++print("CKPT-NR gk nan?", torch.isnan(k3c.grad).any().item(),
++      "gv nan?", torch.isnan(v3c.grad).any().item(),
++      "gq nan?", torch.isnan(qc.grad).any().item())
++
++# ---- no_grad first pass then recompute (the mcore outer pattern) ----
++k3d = k3.detach().clone().requires_grad_(True)
++v3d = v3.detach().clone().requires_grad_(True)
++qd = q.detach().clone().requires_grad_(True)
++with torch.no_grad():
++    _ = chunk(qd, k3d, v3d, idx, 0, CH, 1, DQ ** -0.5, DTYPE)
++outd = torch.utils.checkpoint.checkpoint(
++    chunk, qd, k3d, v3d, idx, 0, CH, 1, DQ ** -0.5, DTYPE,
++    use_reentrant=False)
++outd.sum().backward()
++print("NOGRAD-FIRST gk nan?", torch.isnan(k3d.grad).any().item(),
++      "gv nan?", torch.isnan(v3d.grad).any().item())
++
++print("NAN-REPRO-DONE")
+diff --git a/scripts/v10/v10_dsa.py b/scripts/v10/v10_dsa.py
+index bb605c3..8f0837b 100644
+--- a/scripts/v10/v10_dsa.py
++++ b/scripts/v10/v10_dsa.py
+@@ -279,6 +279,52 @@ class V10DSAIndexer(MegatronModule):
+         return sd
+ 
+ 
++class _IdxSelGatherKV(torch.autograd.Function):
++    """index_select replacement for t3[hsl, g0] (advanced indexing).
++
++    NPU's advanced __getitem__ with an index tensor runs at ~1.9GB/s
++    while index_select on the flattened view saturates ~145GB/s — 76x
++    on the operand size measured 2026-11-27 (.95 rig, trainer shapes
++    H=2/nk=2050/dq=128/CH=256: chunk body 571ms -> ~10ms, 57x; fwd
++    gather 270.8ms -> 0.9ms, legacy-exact bwd index_put_ 4.2ms).
++
++    Backward = the EXACT op the legacy advanced-indexing autograd uses
++    — index_put_((expanded-arange, expanded-g0), go, accumulate=True) —
++    proven BITWISE-IDENTICAL to the legacy grad on a duplicate-heavy
++    CPU probe (scripts/v10/tests/probe_legacy_backward.py C1 maxdiff
++    0.0) so gradient accumulation order (fp32 rounding under duplicate
++    indices) is preserved bit-for-bit.
++    """
++
++    @staticmethod
++    def forward(ctx, t3, g0, h0, h1):
++        S = t3.shape[1]
++        hoff = torch.arange(h0, h1, device=g0.device) * S
++        idx = (g0.reshape(1, -1) + hoff.view(-1, 1)).reshape(-1)
++        out = t3.reshape(-1, t3.shape[-1]).index_select(0, idx) \
++                 .view(h1 - h0, g0.shape[0], g0.shape[1], t3.shape[-1])
++        ctx.save_for_backward(g0)
++        ctx.dims = (h0, h1, tuple(t3.shape))
++        return out
++
++    @staticmethod
++    def backward(ctx, go):
++        g0, = ctx.saved_tensors
++        h0, h1, tshape = ctx.dims
++        g = torch.zeros(tshape, dtype=go.dtype, device=go.device)
++        ar = torch.arange(h0, h1, device=g0.device)
++        ii = ar.view(-1, 1, 1).expand(go.shape[0], go.shape[1],
++                                      go.shape[2])
++        jj = g0.unsqueeze(0).expand(go.shape[0], go.shape[1], go.shape[2])
++        g.index_put_((ii, jj), go, accumulate=True)
++        return g, None, None, None
++
++
++def _fast_gather_kv(t3, g0, hsl):
++    """_IdxSelGatherKV adapter preserving the h-slice call shape."""
++    return _IdxSelGatherKV.apply(t3, g0, hsl.start, hsl.stop)
++
++
+ def _dsa_sparse_chunk(q_sl, k3, v3, idx, i0, cend, hs, scale, v_dtype, H, vd):
+     """One query-chunk of the V10.5 gathered-sparse DSA path.
+ 
+@@ -307,7 +353,9 @@ def _dsa_sparse_chunk(q_sl, k3, v3, idx, i0, cend, hs, scale, v_dtype, H, vd):
+     for h0 in range(0, H, hs):
+         hsl = slice(h0, min(h0 + hs, H))
+         # gather+upcast per head-slice: [hs, ch, nk, qk]
+-        kg = k3[hsl, g0].float()
++        # (index_select path — see _fast_gather_kv: 76x the advanced
++        # indexing on NPU, bitwise-identical data movement)
++        kg = _fast_gather_kv(k3, g0, hsl).float()
+         scores[hsl] = torch.einsum(
+             'hcd,hcnd->hcn', qf[hsl], kg) * scale
+     # invalid (originally -1) slots: their clamped key 0 participates
+@@ -316,7 +364,7 @@ def _dsa_sparse_chunk(q_sl, k3, v3, idx, i0, cend, hs, scale, v_dtype, H, vd):
+     probs = torch.softmax(scores, dim=-1).to(v_dtype)
+     for h0 in range(0, H, hs):
+         hsl = slice(h0, min(h0 + hs, H))
+-        vg = v3[hsl, g0]                                # [hs, ch, nk, vd]
++        vg = _fast_gather_kv(v3, g0, hsl)               # [hs, ch, nk, vd]
+         out_blk[hsl] = torch.einsum('hcn,hcnd->hcd', probs[hsl], vg)
+     return out_blk
+ 
+-- 
+2.56.0.windows.4
+

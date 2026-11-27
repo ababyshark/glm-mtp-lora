@@ -1,0 +1,29 @@
+From bd1c51a0a2758110da09c525ce00fe7402b461f8 Mon Sep 17 00:00:00 2001
+From: EDY <edy@glm-work.local>
+Date: Fri, 27 Nov 2026 16:18:26 +0800
+Subject: [PATCH 04/10] ledger #22 close + #25: V11 grouped-mm landed;
+ MindSpeed research correction (public Function wrapper exists, dw via
+ group_type=2; TE-route rationale; perf tables corroborate launch-bound
+ regime)
+
+---
+ docs/V10_TRAIN.md | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/docs/V10_TRAIN.md b/docs/V10_TRAIN.md
+index 0734dd7..0118f24 100644
+--- a/docs/V10_TRAIN.md
++++ b/docs/V10_TRAIN.md
+@@ -147,7 +147,8 @@ CP 策略：250/500/750/1000；续训 --load-cp ...cp{N}_rank{rank}.pt
+ | 19 | **diag EVAL-FIXED argmax-agree 广播 bug**：`full.argmax(-1)` 带 batch 维 [S-1,1] 与 tgt [S-1] 比较广播成 [S-1,S-1]（~100 万 mostly-False 对）→ agree 恒报 ~0.013 垃圾值。**数学矛盾检获**：draft CE 1.30 → 命中率 ≥27%，1.29% 不可能。危害 = 假"对齐崩溃"信号 → 错误干预（降 lr/回退配方）。修复 = argmax 后 squeeze。**当前 run（旧代码在跑）的 EVAL-FIXED agree 仍报垃圾值——忽略之，看 train-batch agree（正确）与 EVAL-FIXED CE（正确）；下次重启恢复** | ✅ 修（下次启动生效） |
+ | 20 | **eval_d15 深度循环缩进脱出**：`accept.append`/`ces.append`/`h_prev=d_k.detach()` 三行缩进在 `for k` 循环外 → 25 格矩阵退化成 5 个跨深度混合值，且 h_prev 从不链式（D2-D5 全用主 hidden）→"baseline 最优、CE 反升至 9.54"的反常假象数据。修复 = 三行缩进进循环（每深度独立记录 + 真链式）。**教训：评测脚本先验形态（基线应劣于训练后、深度衰减应单调）再采信数字**；本次靠"每行只有 1 列 + 与旧跑数字逐位一致"两条线索定位 | ✅ 修（2026-11-21，矩阵已重测） |
+ | 21 | **grouped 专家三连 bug（接线冒烟检获）**：① `_grouped_fc` 对 [in,out] 转置存储参数做了 `bmm(x, w.transpose)`（期望 [out,in]）——fc2 形状必炸、fc1 仅因单测 H=fc1_out 巧合潜伏（真实 7168/256 必炸）；修复 = 去 transpose。② dispatcher `tokens_per_expert` 在 CPU 与 NPU 张量混算；修复 = `tpe.to(device)` + max_t 取 CPU 值免同步。③ **TP 双重 reduce**：RowParallelLinear 专家路径 `explicit_expert_comm=True` 跳过内部 reduce（layers.py:1341），combine 由 dispatcher `token_combine` 的 reduce-scatter 负责——grouped 模块自己又 reduce 一次 = 16× 过冲 → 饱和 → baseline CE 10.8（均匀随机）。修复 = 删手动 reduce。**终审锚点：grouped baseline eval 与 sequential 逐位对拍**（D1 accept 0.7140 = 0.7140，CE 1.3551 vs 1.3749 = bmm 求和序容差） | ✅ 修（2026-11-21） |
+-| 22 | **grouped pad+bmm 性能倒退（裁决：默认关）**：chunk 扫描 64/256/512 稳态 dec=43/35/33s vs 顺序 25-28s——pad/gather/scatter 工作区流量（[E,chunk,H] 全物化，偏斜下 E×chunk×H ≫ T×H）> 省下的 ~24k launch。正确性 ✓（chunk 间 loss/gnorm 逐位一致 + baseline 对拍）但慢 15-20%。**裁决：GLM53_V10_GROUPED 旋钮保留默认 OFF，长跑用顺序路径**；真修复 = npu_grouped_matmul（无 backward，需 fwd 用算子 + 自定义 dw backward）→ V11 范围 | 📋 V11 挂账 |
++| 22 | **grouped pad+bmm 性能倒退（裁决：默认关）**：chunk 扫描 64/256/512 稳态 dec=43/35/33s vs 顺序 25-28s——pad/gather/scatter 工作区流量（[E,chunk,H] 全物化，偏斜下 E×chunk×H ≫ T×H）> 省下的 ~24k launch。正确性 ✓（chunk 间 loss/gnorm 逐位一致 + baseline 对拍）但慢 15-20%。**裁决：GLM53_V10_GROUPED 旋钮保留默认 OFF，长跑用顺序路径**；真修复 = npu_grouped_matmul（op 无注册 backward，需自定义 autograd.Function）→ ✅ **V11 已落地（#25）** | ✅ 结案（V11 刀落地） |
++| 25 | **V11 grouped-mm 落地 + 社区对照修正（2026-11-27）**：`v10_grouped_mm.py`（commit ec84989）= V10GroupedExpertsMM 子类化 pad+bmm 模块（共享 [E,k,n] 布局与 fill 路径），仅换 `_grouped_fc` → npu_grouped_matmul；自定义 `_GroupedMMFn` 补 dx（同算子转置视图反乘，非连续视图实测可入算子，回退循环零触发）。门禁：CPU 5/5（mock 逐位）+ NPU A/B（fwd rel 4.9e-3 / dx 3.3e-3）+ 真几何微基准 **5.40×**（E=288 H=6144 f=2048 T=32768：139.1ms→25.8ms，模块级）；算子姿势坑（pybind 报错才暴露 schema）：**x 与 weight 都是列表**（weight=[3D张量]）、**nn.Parameter 必须 .detach() 解包**。**社区对照修正（用户追问触发）**：① MindSpeed **核心库**（AtomGit Ascend/MindSpeed ≠ MindSpeed-LLM，调研盲区）有公开 `mindspeed/ops/grouped_matmul.py` = 同款 autograd.Function（dx 同技巧；**dw 用 group_type=2 反轴姿势**：[inp.T] 当 x、[grad_output] 当 weight、k 轴分组——#22 旧结论"dw 不可行"系探测姿势单一所致，过度概括，将来全参数 MTP+融合可抄此姿势）；② MindSpeed-LLM 的 --moe-grouped-gemm **必须 --transformer-impl transformer_engine**（mcore 分组实现只在 TE 后端，local 从未实现即 backends.py L136）——内核劫持为 npu_gmm 融合算子（带 GMM+ADD wgrad 累加）；我们走 local 3 行 spec swap 免 TE shim；③ 他们性能表印证 #22 物理：ffn=32768 倒退 -5.3%、4096 +8.6%、16专家/卡 +44%——分组只在"专家小/每卡多"发射受限区间赢，我们是 288 专家 f=2048 正中收益区。**我们的差异化**：冻结专家 ⇒ 砍 dw（省反轴调用 + 大声守卫拦全参数误用）+ local 零依赖 + 双变体共用 fill + 自有验证门禁 | ✅ 已上线（.92 首跑中） |
+ | 24 | **评测 tokenization 失配（检获于分组评测核查）**：d15 矩阵（含历史 eh 审计）用的 ce16p ids 是**无 system 段**的 tokenize 管线（882 tok），而训练消费的是 LF 模板形式（`<|system|>Reasoning Effort: Max`，cutoff 1024）——分布轻度漂移。d15 数字内部自洽但与训练形式不完全一致；分组评测改用训练忠实 tokenization（train_ds[ds_idx]），**两套数字不可横向对比**。已验证 train_ds 与 jsonl 同序（30000 条，ds[0]=jsonl[0]）
+ | 23 | **EVAL-FIXED off-by-one（#19 修复引入）**：`_fixed_diag` 循环 `range(0, logits.shape[0]-1, 256)` 只约束起点——末块 `logits[768:1024]` 取满 256 行而 `tgt=input_ids[0,1:]` 只有 1023 → `am==tgt` 广播 1024 vs 1023 爆炸。首跑进程（内存=旧代码）不崩；续跑进程（新代码）每 10 步 16 连炸——**非致命包装按设计兜住，训练无损**，train-batch diag（真信号）完好。修复 = 循环以 tgt 长度为准 + end 钳位 + am reshape(-1)。教训：**"下次启动生效"的修复必须带着自己的回归测试**（#19 无测试→#23 引入） | ✅ 修（2026-11-21，下次启动生效） |
+ 
+-- 
+2.56.0.windows.4
+
