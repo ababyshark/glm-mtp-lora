@@ -72,7 +72,7 @@ docker stop glm53-mtp-eval-v105
 docker exec -d glm53-train-v104 bash -c "
   GLM53_V10_MTP_ONLY=0 GLM53_V10_MTP_LORA=1 GLM53_V10_MTP_LORA_LR=1e-4 \
   GLM53_V10_H_QUEUE=/mnt/cephfs/v104_hqueue \
-  V10_LOAD_CP='/data/v104/saves_v104/cp<N>_rank{rank}' \
+  V10_LOAD_CP='/data/v104/saves_v104/cp<N>_rank{rank}.pt' \
   V10_SKIP=<N> \
   V10_LOG=/data/v104/glm-mtp-lora/logs/v104_train_95_resume<N>.log \
   bash /data/v104/glm-mtp-lora/deploy/launch_v104_train_95.sh"
