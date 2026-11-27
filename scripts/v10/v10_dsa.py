@@ -279,6 +279,52 @@ class V10DSAIndexer(MegatronModule):
         return sd
 
 
+class _IdxSelGatherKV(torch.autograd.Function):
+    """index_select replacement for t3[hsl, g0] (advanced indexing).
+
+    NPU's advanced __getitem__ with an index tensor runs at ~1.9GB/s
+    while index_select on the flattened view saturates ~145GB/s — 76x
+    on the operand size measured 2026-11-27 (.95 rig, trainer shapes
+    H=2/nk=2050/dq=128/CH=256: chunk body 571ms -> ~10ms, 57x; fwd
+    gather 270.8ms -> 0.9ms, legacy-exact bwd index_put_ 4.2ms).
+
+    Backward = the EXACT op the legacy advanced-indexing autograd uses
+    — index_put_((expanded-arange, expanded-g0), go, accumulate=True) —
+    proven BITWISE-IDENTICAL to the legacy grad on a duplicate-heavy
+    CPU probe (scripts/v10/tests/probe_legacy_backward.py C1 maxdiff
+    0.0) so gradient accumulation order (fp32 rounding under duplicate
+    indices) is preserved bit-for-bit.
+    """
+
+    @staticmethod
+    def forward(ctx, t3, g0, h0, h1):
+        S = t3.shape[1]
+        hoff = torch.arange(h0, h1, device=g0.device) * S
+        idx = (g0.reshape(1, -1) + hoff.view(-1, 1)).reshape(-1)
+        out = t3.reshape(-1, t3.shape[-1]).index_select(0, idx) \
+                 .view(h1 - h0, g0.shape[0], g0.shape[1], t3.shape[-1])
+        ctx.save_for_backward(g0)
+        ctx.dims = (h0, h1, tuple(t3.shape))
+        return out
+
+    @staticmethod
+    def backward(ctx, go):
+        g0, = ctx.saved_tensors
+        h0, h1, tshape = ctx.dims
+        g = torch.zeros(tshape, dtype=go.dtype, device=go.device)
+        ar = torch.arange(h0, h1, device=g0.device)
+        ii = ar.view(-1, 1, 1).expand(go.shape[0], go.shape[1],
+                                      go.shape[2])
+        jj = g0.unsqueeze(0).expand(go.shape[0], go.shape[1], go.shape[2])
+        g.index_put_((ii, jj), go, accumulate=True)
+        return g, None, None, None
+
+
+def _fast_gather_kv(t3, g0, hsl):
+    """_IdxSelGatherKV adapter preserving the h-slice call shape."""
+    return _IdxSelGatherKV.apply(t3, g0, hsl.start, hsl.stop)
+
+
 def _dsa_sparse_chunk(q_sl, k3, v3, idx, i0, cend, hs, scale, v_dtype, H, vd):
     """One query-chunk of the V10.5 gathered-sparse DSA path.
 
@@ -307,7 +353,9 @@ def _dsa_sparse_chunk(q_sl, k3, v3, idx, i0, cend, hs, scale, v_dtype, H, vd):
     for h0 in range(0, H, hs):
         hsl = slice(h0, min(h0 + hs, H))
         # gather+upcast per head-slice: [hs, ch, nk, qk]
-        kg = k3[hsl, g0].float()
+        # (index_select path — see _fast_gather_kv: 76x the advanced
+        # indexing on NPU, bitwise-identical data movement)
+        kg = _fast_gather_kv(k3, g0, hsl).float()
         scores[hsl] = torch.einsum(
             'hcd,hcnd->hcn', qf[hsl], kg) * scale
     # invalid (originally -1) slots: their clamped key 0 participates
@@ -316,7 +364,7 @@ def _dsa_sparse_chunk(q_sl, k3, v3, idx, i0, cend, hs, scale, v_dtype, H, vd):
     probs = torch.softmax(scores, dim=-1).to(v_dtype)
     for h0 in range(0, H, hs):
         hsl = slice(h0, min(h0 + hs, H))
-        vg = v3[hsl, g0]                                # [hs, ch, nk, vd]
+        vg = _fast_gather_kv(v3, g0, hsl)               # [hs, ch, nk, vd]
         out_blk[hsl] = torch.einsum('hcn,hcnd->hcd', probs[hsl], vg)
     return out_blk
 
