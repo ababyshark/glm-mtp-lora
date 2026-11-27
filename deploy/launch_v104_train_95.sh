@@ -135,10 +135,16 @@ cd "$GIT_TREE"
 STEPS=${V10_STEPS:-500}
 CPINT=${V10_CP_INTERVAL:-10}   # run-18: 50 -> 10 (early stitchable artifacts; save ~1G/CP, trivial)
 V10_LOG=${V10_LOG:-$GIT_TREE/logs/v104_train_95.log}
+# V10_SKIP: data-cursor skip on resume — REQUIRED with V10_LOAD_CP. The
+# trainer's auto-derive (v10_trainer.py L1049) runs AFTER the batcher
+# pre-skip (L783) so it never takes effect: without V10_SKIP the resumed
+# loop re-consumes order[0..] (first N windows re-trained, last N of the
+# 500-window h stock never seen). V10_SKIP == restored steps (cp30 -> 30).
 exec $PY -m torch.distributed.run --nproc_per_node=16 --master_port=29793 \
   scripts/v10/v10_trainer.py \
   --max-steps "$STEPS" --cp-interval "$CPINT" --tp-size 16 --batch-size 1 \
   --vendor "$VENDOR" \
   --output-dir "$V10_OUTPUT_DIR" \
   ${V10_LOAD_CP:+--load-cp "$V10_LOAD_CP"} \
+  ${V10_SKIP:+--skip-batches "$V10_SKIP"} \
   > "$V10_LOG" 2>&1
