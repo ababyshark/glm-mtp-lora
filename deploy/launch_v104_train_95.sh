@@ -134,9 +134,11 @@ mkdir -p "$GIT_TREE/logs"
 cd "$GIT_TREE"
 STEPS=${V10_STEPS:-500}
 CPINT=${V10_CP_INTERVAL:-10}   # run-18: 50 -> 10 (early stitchable artifacts; save ~1G/CP, trivial)
+V10_LOG=${V10_LOG:-$GIT_TREE/logs/v104_train_95.log}
 exec $PY -m torch.distributed.run --nproc_per_node=16 --master_port=29793 \
   scripts/v10/v10_trainer.py \
   --max-steps "$STEPS" --cp-interval "$CPINT" --tp-size 16 --batch-size 1 \
   --vendor "$VENDOR" \
   --output-dir "$V10_OUTPUT_DIR" \
-  > "$GIT_TREE/logs/v104_train_95.log" 2>&1
+  ${V10_LOAD_CP:+--load-cp "$V10_LOAD_CP"} \
+  > "$V10_LOG" 2>&1
