@@ -345,6 +345,33 @@ def main():
         if cand_mcore in rank_params[0] and (VI + cand_rel) in key_home:
             put(VI + cand_rel, get(0, cand_mcore).float(), "mtp.embed")
 
+    # ---- vllm-ascend strict loader: inject 7 never-trained norm biases ----
+    # Newer vllm builds declare bias params on the GLM5-MTP drafter norms
+    # and REFUSE to serve when the checkpoint lacks them ("Following
+    # weights were not initialized"). NO GLM-5.3-Flash checkpoint carries
+    # these keys (probe-verified against the original BF16 dir: layers.45
+    # has exactly 2 bias keys — MoE e_score_correction_bias + indexer
+    # k_norm.bias, both already present here). Zeros are the exact
+    # bias-free math; each rides the shard already holding its sibling
+    # .weight (co-located placement). GLM53_V10_STITCH_INJECT_BIAS=0
+    # disables for legacy-vllm targets.
+    extra = {}
+    if os.environ.get("GLM53_V10_STITCH_INJECT_BIAS", "1") == "1":
+        for rel in ("hnorm.weight", "enorm.weight",
+                    "input_layernorm.weight",
+                    "post_attention_layernorm.weight",
+                    "self_attn.q_a_layernorm.weight",
+                    "self_attn.kv_a_layernorm.weight",
+                    "shared_head.norm.weight"):
+            bkey = VI + rel[:-len(".weight")] + ".bias"
+            if bkey not in key_home and (VI + rel) in key_home:
+                sib = vendor_tensor(VI + rel)
+                extra[bkey] = (key_home[VI + rel],
+                               torch.zeros(tuple(sib.shape),
+                                           dtype=sib.dtype))
+                print(f"[stitch] inject-bias {bkey} "
+                      f"zeros{tuple(sib.shape)} {sib.dtype}", flush=True)
+
     # ---- cross-check: every trainable CP key consumed or consciously kept
     consumed = set()
     for name in rank_params[0]:
@@ -380,11 +407,14 @@ def main():
     by_file = defaultdict(dict)
     for key, t in modified.items():
         by_file[key_home[key]][key] = t
+    for bkey, (fname, zt) in extra.items():
+        by_file[fname][bkey] = zt
     for fname, patches in sorted(by_file.items()):
         path = os.path.join(args.out_dir, fname)
         tensors = load_file(path)
         for key, t in patches.items():
-            assert key in tensors, f"{key} not in {fname}"
+            if key not in tensors:          # injected bias keys are new
+                print(f"[stitch] +inject {key} into {fname}", flush=True)
             tensors[key] = t
         save_file(tensors, path, metadata={"format": "pt"})
         print(f"[stitch] patched {fname} ({len(patches)} tensors)", flush=True)
@@ -417,6 +447,7 @@ def main():
                       "adapter_delta_norms": {m: dn
                                               for m, dn in _m_audit}}
                      if lora_keys else None),
+        "injected_bias_keys": sorted(extra),
     }
     with open(os.path.join(args.out_dir, "mtp_stitch_manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1)
