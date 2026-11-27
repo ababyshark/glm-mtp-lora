@@ -506,6 +506,12 @@ B=1 时每步 = 一个样本；cmb 混合医疗/代码/推理文本，单样本 
    /data/v104/eval_data（他们 specbench 目录只读不碰）。
 3. **引号嵌套**：pwsh→ssh→ssh→docker exec 多层引号必炸——here-string stdin 直通
    （+ `# end` 尾行挡 PS 管道的 CR）。
+4. **PS 管道编码损坏（本次实锤）**：`Get-Content -Raw | ssh cat > file` 传含 CJK
+   注释的脚本，UTF-8 多字节被管道按本地编码重解码——launch 脚本 L60 行尾续行符
+   `\` 被吃掉 → bash 语法错误 → `docker exec -d` 静默失败（resume 假启动，日志
+   缺失+进程零）。**修法 = base64 传输**（本地 `[Convert]::ToBase64String(
+   [IO.File]::ReadAllBytes(f))` → 远端 `base64 -d >`，ASCII 免疫）+ 远端
+   `bash -n` 语法验证后再用。教训：**含 CJK 的脚本一律 base64 上传**。
 
 **K̄ 结果（同一管线、同一转换数据、seed 42、K=5，噪声底 ±0.004）：**
 
