@@ -53,7 +53,10 @@ h-queue（`/mnt/cephfs/v104_hqueue`，500 窗口库存）与本臂无关，臂 B
 - 方向理由：训 MTP、冻结 backbone——draft 向固定主干预测对齐，链分歧问题
   构造性不存在
 - 启动差异（相对臂 A）：`GLM53_V10_MTP_ONLY=1 GLM53_V10_MTP_LORA=0`
-  （= launch 脚本默认，但显式传防错臂）+ `V10_OUTPUT_DIR=saves_v104_armB_mtp`
+  `GLM53_V10_GROUPED=1 GLM53_V10_GROUPED_MM=0`（**后两项必须成对**：launch
+  脚本 L126 默认 GROUPED_MM=1 = LoRA 臂的冻结专家融合内核，全参 MTP 会在
+  首步前崩 `V10GroupedExpertsMM requires FROZEN routed experts`——14:44
+  首发即栽此雷，14:44:50 补传后重发）+ `V10_OUTPUT_DIR=saves_v104_armB_mtp`
   （不覆写臂 A 的 CP）+ 新日志名 `v104_train_96_mtp.log` + 无 LOAD_CP/SKIP
   （从 vendor 起跑）
 - LR：mtp 1e-5（launch 默认 GLM53_V10_MTP_LR）
