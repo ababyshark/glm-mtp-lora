@@ -698,7 +698,43 @@ def main():
                     if p.requires_grad]
     params = [p for _, p in params_named]
     n_train = sum(p.numel() for p in params)
-    master = {n: p.detach().clone().float() for n, p in params_named}
+    # ---- V10.6 SHARD_OPT (arm B memory fix, 2026-11-28; the 6-launch OOM
+    # saga: full-param MTP on replicated EP=1 experts costs masters+moments
+    # +fp32 grads ≈ 5.7G/card). The MTP subtree mixes TWO topologies:
+    #   TP-sharded tensors (attention linears etc.) — every rank already
+    #   holds ONLY its slice; sharding is inherent, owner = the rank itself.
+    #   EP=1 replicated experts (identical on all 16) — round-robin i%world
+    #   ownership. Distinguished at init by an exact fp64-sum fingerprint
+    #   (allgathered; equal sums across ranks ⇒ replicated).
+    # Per-rank states shrink to (own TP slices + 1/16 of replicated) — the
+    # step-end sync broadcasts ONLY the replicated params from their owners
+    # (same collective order on every rank; TP-sharded names need no sync).
+    # Clip: sq_sum is allreduced over owned grads — sums to EXACTLY the
+    # unsharded per-view norm (TP slices total + replicated once).
+    shard_opt = (os.environ.get("GLM53_V10_SHARD_OPT", "0") == "1"
+                 and world > 1)
+    _owner, _REPLICATED = {}, set()
+    if shard_opt:
+        _fp = torch.zeros(len(params_named), dtype=torch.float64, device=dev)
+        for _i, (_n, _p) in enumerate(params_named):
+            _fp[_i] = _p.detach().double().sum()
+        _gathered = [torch.zeros_like(_fp) for _ in range(world)]
+        dist.all_gather(_gathered, _fp)
+        for _i, (_n, _p) in enumerate(params_named):
+            if all(int(_gathered[_r][_i].item() == _gathered[0][_i].item())
+                   for _r in range(1, world)):
+                _REPLICATED.add(_n)
+        for _i, (_n, _p) in enumerate(params_named):
+            _owner[_n] = (_i % world) if _n in _REPLICATED else rank
+        del _fp, _gathered
+        if rank == 0:
+            _rp = sum(p.numel() for n, p in params_named if n in _REPLICATED)
+            print(f"[v10-trainer {_stamp()}] SHARD_OPT: "
+                  f"{len(_REPLICATED)}/{len(params_named)} replicated tensors "
+                  f"({_rp/1e6:.1f}M params) round-robin over {world} ranks; "
+                  f"TP-sharded rest stay rank-local", flush=True)
+    master = {n: p.detach().clone().float() for n, p in params_named
+              if not shard_opt or _owner[n] == rank}
     for t in master.values():
         t.requires_grad_(False)
     # LR 分组（专家铁律⑤，2026-11-22）：MTP（学生）的学习率必须高于主模型
@@ -713,9 +749,11 @@ def main():
                if mtp_lora else args.lr)
     # 分组必须互斥：mtp.*.lora_* 两个谓语都命中（AdamW 拒绝重复参数）。
     # 先 "lora_" 后 mtp.*——decoder lora 与 mtp 全参的旧分组语义不变。
-    lora_master = [master[n] for n, _ in params_named if "lora_" in n]
+    lora_master = [master[n] for n, _ in params_named
+                   if "lora_" in n and n in master]
     mtp_master = [master[n] for n, _ in params_named
-                  if n.startswith("mtp.") and "lora_" not in n]
+                  if n.startswith("mtp.") and "lora_" not in n
+                  and n in master]
     other_master = [master[n] for n, _ in params_named
                     if "lora_" not in n and not n.startswith("mtp.")]
     groups = [{"params": lora_master, "lr": lora_lr, "base_lr": lora_lr}]
@@ -739,6 +777,10 @@ def main():
         print(f"[v10-trainer rank0 {_stamp()}] trainable: {n_train} ({len(params)} tensors) = "
               f"LoRA {n_lora_p/1e6:.1f}M/{n_lora_t}t + MTP {n_mtp_p/1e6:.1f}M/{n_mtp_t}t "
               f"lr=lora {lora_lr} / mtp {mtp_lr} optimizer=fp32-master"
+              f"{' [SHARD_OPT: '
+                f'{len(master)}/{len(params_named)} local, '
+                f'{sum(t.numel() for t in master.values())/2**20:.0f}M owned]'
+                if shard_opt else ''}"
               f"{' [V10.5 mtp-lora: MTP base FROZEN, adapters only — RFC-20261126-001]' if mtp_lora else ''}",
               flush=True)
 
@@ -1045,6 +1087,17 @@ def main():
     if args.load_cp:
         cp_file = args.load_cp.replace("{rank}", os.environ.get("RANK", "0"))
         restored = load_cp(model, optimizer, cp_file, master=master)
+        if shard_opt:
+            # load_cp synced only the locally-owned masters into the model;
+            # the non-owned replicated params still hold the init fill —
+            # pull the trained values from their owners before step 1.
+            with torch.no_grad():
+                for _n, _p in params_named:
+                    if _n in _REPLICATED:
+                        dist.broadcast(_p.data, src=_owner[_n])
+            # masters for non-owned replicas don't exist locally; the next
+            # optimizer.step() only touches owned ones, so no master sync
+            # is needed for correctness.
         start_step = restored
         args.skip_batches = max(args.skip_batches, restored)
         if rank == 0:
@@ -1102,26 +1155,54 @@ def main():
             for n, p in params_named:
                 g = p.grad
                 if g is None:
-                    master[n].grad = None
+                    if n in master:
+                        master[n].grad = None
                     continue
-                if not bool(torch.isfinite(g).all()):
-                    nonfinite += 1
-                gf = g.detach().float()
-                sq = float(gf.pow(2).sum())
-                sq_sum += sq
-                if "lora_" in n:
-                    g_lora_sq += sq
-                    g_lora_n += 1
-                elif n.startswith("mtp."):
-                    g_mtp_sq += sq
-                    g_mtp_n += 1
-                    bucket = _mtp_grad_bucket(n)
-                    g_sub_sq[bucket] = g_sub_sq.get(bucket, 0.0) + sq
-                master[n].grad = gf
+                if n in master:      # SHARD_OPT: stats only over locally-owned
+                    if not bool(torch.isfinite(g).all()):
+                        nonfinite += 1   # replicated grads are identical on
+                                         # every rank — counting only the
+                                         # owner's copy keeps the allreduced
+                                         # total exact (a NaN still poisons
+                                         # the owner's sq_sum ⇒ gnorm ⇒ skip)
+                    gf = g.detach().float()
+                    sq = float(gf.pow(2).sum())
+                    sq_sum += sq
+                    if "lora_" in n:
+                        g_lora_sq += sq
+                        g_lora_n += 1
+                    elif n.startswith("mtp."):
+                        g_mtp_sq += sq
+                        g_mtp_n += 1
+                        bucket = _mtp_grad_bucket(n)
+                        g_sub_sq[bucket] = g_sub_sq.get(bucket, 0.0) + sq
+                    master[n].grad = gf
                 p.grad = None      # BUG FIX: autograd ACCUMULATES p.grad across
                                    # steps — without this the optimizer trains
                                    # on SUM(historical grads) (gnorm 6.4→46
                                    # linear climb, error-ledger #16)
+            if shard_opt:
+                # Owned-only partials → global: Σ(own TP slices) + replicated
+                # counted exactly once across the round-robin = the SAME
+                # value the unsharded per-view norm produced.
+                _t = torch.tensor([sq_sum, float(nonfinite), g_lora_sq,
+                                   g_mtp_sq, float(g_lora_n),
+                                   float(g_mtp_n)], device=dev)
+                dist.all_reduce(_t)
+                sq_sum, nonfinite = float(_t[0]), int(round(float(_t[1])))
+                g_lora_sq, g_mtp_sq = float(_t[2]), float(_t[3])
+                g_lora_n = int(round(float(_t[4])))
+                g_mtp_n = int(round(float(_t[5])))
+                if step == 1:
+                    # UNIFORM across ranks (an empty local dict must still
+                    # join the gather — a rank skipping a collective here
+                    # would deadlock the rest); R8 audit buckets union.
+                    _kl = [None] * world
+                    dist.all_gather_object(_kl, sorted(g_sub_sq))
+                    for _k in sorted(set().union(*[set(k) for k in _kl])):
+                        _t3 = torch.tensor([g_sub_sq.get(_k, 0.0)], device=dev)
+                        dist.all_reduce(_t3)
+                        g_sub_sq[_k] = float(_t3[0])
         if step == 1 and rank == 0:
             pm = dict(model.named_parameters())
             frozen_with_grad = [n for n, p in pm.items()
@@ -1140,7 +1221,7 @@ def main():
                           flush=True)
         if nonfinite and step <= 2 and rank == 0:
             bad = [n for n, _ in params_named
-                   if master[n].grad is not None
+                   if n in master and master[n].grad is not None
                    and not bool(torch.isfinite(master[n].grad).all())]
             print(f"[v10-trainer {_stamp()}] NONFINITE grad owners (first 8): {bad[:8]} "
                   f"total={len(bad)}", flush=True)
@@ -1166,13 +1247,35 @@ def main():
                 g["lr"] = min_lr + (g["base_lr"] - min_lr) * 0.5 * (1 + _m.cos(_m.pi * prog))
         clip = float(os.environ.get("GLM53_V10_CLIP", "1.0"))
         if clip > 0:
-            torch.nn.utils.clip_grad_norm_(
-                [master[n] for n, _ in params_named if master[n].grad is not None],
-                clip)
+            if shard_opt:
+                # gnorm above is the allreduced GLOBAL norm (identical on
+                # every rank) — scale only the locally-owned grads with it;
+                # numerically the same clip the unsharded path applies.
+                if gnorm > clip:
+                    _s = clip / (gnorm + 1e-6)
+                    for _m in master.values():
+                        if _m.grad is not None:
+                            _m.grad.mul_(_s)
+            else:
+                torch.nn.utils.clip_grad_norm_(
+                    [master[n] for n, _ in params_named
+                     if master[n].grad is not None],
+                    clip)
         optimizer.step()
         with torch.no_grad():
             for n, p in params_named:
-                p.data.copy_(master[n].data.to(p.dtype))
+                if n in master:          # own TP slice or owned replica
+                    p.data.copy_(master[n].data.to(p.dtype))
+        if shard_opt:
+            # Sync the REPLICATED params: the owner broadcasts its updated
+            # bf16 param. TP-sharded names are skipped (owner == self on
+            # every rank; broadcasting would smear one rank's slice over
+            # the others'). Loop order = params_named, identical on every
+            # rank, so the collective sequence matches.
+            with torch.no_grad():
+                for _n, _p in params_named:
+                    if _n in _REPLICATED:
+                        dist.broadcast(_p.data, src=_owner[_n])
         optimizer.zero_grad(set_to_none=True)
         # V10.4 teacher reload (see _chain_ce_loss): the backward is done —
         # restore the frozen decoder params for the next teacher fwd /
