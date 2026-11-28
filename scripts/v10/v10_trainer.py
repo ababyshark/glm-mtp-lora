@@ -735,6 +735,17 @@ def main():
                   f"TP-sharded rest stay rank-local", flush=True)
     master = {n: p.detach().clone().float() for n, p in params_named
               if not shard_opt or _owner[n] == rank}
+    # ---- V10.6 CPU_OPT (GLM53_V10_CPU_OPT=1): host-resident fp32 masters
+    # (+ auto host AdamW moments — torch places optimizer state on the
+    # param's device). The 11/28 fingerprint proved the MTP is ~96%
+    # per-rank-distinct (TP expert layout): optimizer states are
+    # INHERENTLY local, ~5.3G/card at 442M owned — no cross-rank sharding
+    # can fix that. Offload moves masters+moments to host RAM; per-step
+    # cost = grad up (1.8G) + master down (1.8G) over PCIe + CPU adam
+    # ≈ 2-3s on a 420s step. Cast-back crosses devices via copy_().
+    cpu_opt = os.environ.get("GLM53_V10_CPU_OPT", "0") == "1"
+    if cpu_opt:
+        master = {n: t.cpu() for n, t in master.items()}
     for t in master.values():
         t.requires_grad_(False)
     # LR 分组（专家铁律⑤，2026-11-22）：MTP（学生）的学习率必须高于主模型
@@ -1176,7 +1187,7 @@ def main():
                         g_mtp_n += 1
                         bucket = _mtp_grad_bucket(n)
                         g_sub_sq[bucket] = g_sub_sq.get(bucket, 0.0) + sq
-                    master[n].grad = gf
+                    master[n].grad = gf.cpu() if cpu_opt else gf
                 p.grad = None      # BUG FIX: autograd ACCUMULATES p.grad across
                                    # steps — without this the optimizer trains
                                    # on SUM(historical grads) (gnorm 6.4→46
