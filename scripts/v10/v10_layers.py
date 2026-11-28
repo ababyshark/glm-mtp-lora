@@ -144,8 +144,24 @@ class Glm5NextLayer(MegatronModule):
                 r = _tp_rank()
                 my = y_in[r * shard:(r + 1) * shard]     # [S/TP, B, H]
                 outs = []
+                # GLM53_V10_MOE_RECOMPUTE=1 (arm B full-param MTP): wrap each
+                # chunk's MoE forward in NON-REENTRANT checkpoint so the ~160
+                # experts' routed activations are freed and rebuilt in backward
+                # (~3-5GB/card saved at S=131072 — the 11/28 15:04/15:30 OOMs).
+                # use_reentrant=False is mandatory: the reentrant flavor drops
+                # the whole region when no INPUT requires grad (R8 trap), while
+                # the MoE graph here hangs off the WEIGHTS (full-param mode).
+                # Frozen-expert arms never set the knob (no graph to save).
+                _moe_recompute = os.environ.get(
+                    "GLM53_V10_MOE_RECOMPUTE", "0") == "1"
                 for c0 in range(0, shard, chunk_rows):
-                    o, _ = sublayer(my[c0:c0 + chunk_rows])
+                    xb = my[c0:c0 + chunk_rows]
+                    if _moe_recompute and torch.is_grad_enabled():
+                        o = torch.utils.checkpoint.checkpoint(
+                            lambda t: sublayer(t)[0], xb,
+                            use_reentrant=False)
+                    else:
+                        o, _ = sublayer(xb)
                     outs.append(o)
                 y_sbh = _gather_along_first_dim(
                     torch.cat(outs, dim=0), group=_tp_group())  # [S, B, H]
