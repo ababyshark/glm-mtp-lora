@@ -97,12 +97,31 @@ class McoreBatcher:
         # come back [B, S, V]. (The V7 parity fed [1, 64] = [B,S] contextual —
         # argmax 73% against HF is only possible with true 64-token contexts.)
         input_ids = torch.full((B, S), self.pad_id, dtype=torch.long)
+        mask_list = []
         for b, t in enumerate(ids_list):
             input_ids[b, :t.shape[0]] = t
+        # V10.4 arrow path: rows may carry a per-position loss_mask (bool,
+        # True = trainable target). Padded positions are masked OFF. Rows
+        # without a mask (LF path) keep the legacy batch dict unchanged.
+        first_row = self.ds[int(idxs[0])] if idxs else {}
+        has_mask = isinstance(first_row, dict) and "loss_mask" in first_row
+        if has_mask:
+            for i in idxs:
+                row = self.ds[int(i)]
+                m = row["loss_mask"]
+                m = m[:self.S] if hasattr(m, "__len__") else m
+                mask_list.append(torch.as_tensor(m, dtype=torch.bool))
         input_ids = input_ids.to(self.device)
         labels = input_ids.clone()
         position_ids = torch.arange(S, device=self.device).unsqueeze(0).expand(B, S).contiguous()
-        return {"input_ids": input_ids, "labels": labels, "position_ids": position_ids}
+        out = {"input_ids": input_ids, "labels": labels,
+               "position_ids": position_ids}
+        if mask_list:
+            lm = torch.zeros(B, S, dtype=torch.bool)
+            for b, m in enumerate(mask_list):
+                lm[b, :m.shape[0]] = m
+            out["loss_mask"] = lm.to(self.device)
+        return out
 
     # mcore schedule contract: next(data_iterator) → (data, loss_mask)
     def __iter__(self):

@@ -179,6 +179,32 @@ def test_dsa_attention_forward_backward(cpu_env):
     assert attn.q_a_proj.weight.grad is not None
 
 
+def test_dsa_sparse_matches_dense(cpu_env, monkeypatch):
+    """V10.4 128k: the gathered-sparse attention path (large S) must equal
+    the dense-with-mask path on identical inputs — softmax over the selected
+    keys (+ clamped key-0 column) == softmax over the full masked row."""
+    from v10_dsa import V10DSAAttention
+
+    cfg = _make_cfg()
+    attn = V10DSAAttention(cfg, layer_number=2)
+    _seed_params(attn, seed=41)
+    S, B, H = 96, 1, cfg.hidden_size
+    x = torch.randn(S, B, H, dtype=torch.bfloat16)
+    with torch.no_grad():
+        out_dense, _ = attn(x)
+        monkeypatch.setenv("GLM53_V10_DSA_SPARSE_MIN", "1")
+        monkeypatch.setenv("GLM53_V10_ATTN_CHUNK", "17")   # ragged blocks
+        out_sparse, _ = attn(x)
+    torch.testing.assert_close(out_dense.float(), out_sparse.float(),
+                               rtol=2e-2, atol=2e-2)
+    # and the blocked indexer (tiny chunk) must match the single-block path
+    with torch.no_grad():
+        monkeypatch.setenv("GLM53_V10_IDX_CHUNK", "5")
+        out_blk, _ = attn(x)
+    torch.testing.assert_close(out_sparse.float(), out_blk.float(),
+                               rtol=2e-2, atol=2e-2)
+
+
 def test_dsa_head_split_shapes(cpu_env):
     """kv_b_proj must carry (nope+v) per head; kv_a stays lora-replicated."""
     from v10_dsa import V10DSAAttention

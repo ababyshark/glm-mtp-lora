@@ -19,6 +19,8 @@ Checkpoint facts (probe 2026-11-19):
   b_proj [64,4096]; f_a/g_a [128,4096]; f_b/g_b [8192,128] (all bf16);
   o_norm [128]; o_proj [4096,8192].
 """
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -49,6 +51,93 @@ class GlmKDASubmodules:
 def _kda_l2norm(x, dim=-1, eps=1e-6):
     # HF/FLA aligned: sqrt + divide, NOT F.normalize
     return x / torch.sqrt((x * x).sum(dim=dim, keepdim=True) + eps)
+
+
+def _kda_scan_forward(query, key, value, g, beta, k_beta, v_beta, n_chunks,
+                      chunk_size, mask, mask_inter, eye, BLK):
+    """V10.4 ASSOCIATIVE-SCAN path (2026-11-24, .95 run-7: the 2048-chunk
+    python state loop was 95% of the KDA layer's kernel launches —
+    torch_npu's ~5ms small-op dispatch made the 131k teacher fwd
+    launch-bound at ~70min/45layers).
+
+    The chunk recurrence is AFFINE:
+        S_j = S_{j-1} @ M_j + B_j
+        M_j = diag(a_j) - K'_j^T @ k_cumdecay_j,   a_j = exp(g_j[-1])
+        B_j = K'_j^T @ v_att_j,    K'_j = k_j * exp(g_j[-1] - g_j)
+    (from S_j = S_{j-1}·diag(a_j) + K'^T(v_att - k_cumdecay·S_{j-1})).
+    The composition is associative (earlier ⊗ later):
+        (M_a, B_a) ⊗ (M_b, B_b) = (M_a M_b, B_a M_b + B_b)
+    so a Hillis-Steele scan over N=2048 chunks is 11 batched steps
+    (~130 kernels vs the loop's ~18k) — math identical, fp reassociation
+    only. All inputs here are the caller's fp32 [B,H,N,ch,d] reshaped
+    (padded, cumsum'd g) tensors; returns [B,H,N,ch,dv].
+    """
+    att_parts, intra_parts = [], []
+    for b0 in range(0, n_chunks, BLK):
+        b1 = min(b0 + BLK, n_chunks)
+        g_blk = g[:, :, b0:b1]                          # [B,H,nb,ch,dk]
+        # NAN ROOT CAUSE (anomaly-traced 2026-11-20): the RAW exponent is
+        # POSITIVE in the triu region (cumsum differences up to +320) ->
+        # exp = inf -> the MUL backward computes grad(0 at masked
+        # positions) * inf = NaN. clamp(max=0) keeps the masked operands
+        # finite: forward bit-identical (masked anyway), backward 0*finite.
+        decay_mask = (g_blk.unsqueeze(-2) - g_blk.unsqueeze(-3)) \
+            .clamp(max=0.0).exp().float()               # [B,H,nb,ch,ch,dk]
+        k_blk = key[:, :, b0:b1]
+        # raw intra-chunk (pre-recursion) attention, block-batched
+        att_parts.append(
+            -(k_beta[:, :, b0:b1].unsqueeze(-2) * k_blk.unsqueeze(-3)
+              * decay_mask).sum(dim=-1).masked_fill(mask, 0))
+        # block-batched q-side intra-chunk scores (mask_inter'd)
+        intra_parts.append(
+            (query[:, :, b0:b1].unsqueeze(-2) * k_blk.unsqueeze(-3)
+             * decay_mask).sum(dim=-1).masked_fill(mask_inter, 0))
+    attn = torch.cat(att_parts, dim=2)                  # [B,H,N,ch,ch]
+    attn_intra = torch.cat(intra_parts, dim=2)
+    # hoisted intra-chunk recursion: chunk-local, N-batched — the loop runs
+    # chunk_size times ONCE for all N chunks (identical math; the legacy
+    # path repeats it per BLK-block).
+    for i in range(1, chunk_size):
+        row = attn[..., i, :i].clone()
+        sub = attn[..., :i, :i].clone()
+        attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
+    attn = attn + eye
+    v_att = attn @ v_beta                               # [B,H,N,ch,dv]
+    k_cumdecay = attn @ (k_beta * g.exp())              # [B,H,N,ch,dk]
+
+    # scan elements
+    g_last = g[:, :, :, -1, :]                          # [B,H,N,dk]
+    a = g_last.exp()
+    k_dec = key * (g_last.unsqueeze(-2) - g).exp()      # K' [B,H,N,ch,dk]
+    Kt = k_dec.transpose(-1, -2)                        # [B,H,N,dk,ch]
+    M_all = torch.diag_embed(a) - Kt @ k_cumdecay       # [B,H,N,dk,dk]
+    B_all = Kt @ v_att                                  # [B,H,N,dk,dv]
+    # Hillis-Steele inclusive scan; i < stride composes with identity
+    # (the padded head of the shift) / zero (for B).
+    N = n_chunks
+    Mm, Bb = M_all, B_all
+    k_head_dim = M_all.shape[-1]
+    I = torch.eye(k_head_dim, dtype=M_all.dtype, device=M_all.device)
+    stride = 1
+    while stride < N:
+        M_sh = torch.cat(
+            [I.view(1, 1, 1, k_head_dim, k_head_dim).expand(
+                M_all.shape[0], M_all.shape[1], stride, k_head_dim, k_head_dim),
+             Mm[:, :, :-stride]], dim=2)
+        B_sh = torch.cat(
+            [torch.zeros_like(Bb[:, :, :stride]), Bb[:, :, :-stride]], dim=2)
+        Mm_new = M_sh @ Mm
+        Bb = B_sh @ Mm + Bb                # uses PRE-update Mm
+        Mm = Mm_new
+        stride *= 2
+    # exclusive prefix: S_{j-1} = inclusive B_{j-1} (S_0 = 0 built in)
+    S_prev = torch.cat(
+        [torch.zeros_like(Bb[:, :, :1]), Bb[:, :, :-1]], dim=2)
+
+    attn_inter = (query * g.exp()) @ S_prev             # [B,H,N,ch,dv]
+    v_prime = k_cumdecay @ S_prev                       # [B,H,N,ch,dv]
+    v_new = v_att - v_prime
+    return attn_inter + attn_intra @ v_new              # [B,H,N,ch,dv]
 
 
 def kda_chunk_forward(query, key, value, g, beta, chunk_size=64):
@@ -82,25 +171,35 @@ def kda_chunk_forward(query, key, value, g, beta, chunk_size=64):
     ]
 
     g = g.cumsum(dim=-2)
+    n_chunks = query.shape[2]
     mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool,
                                  device=query.device), diagonal=0)
-    # NAN ROOT CAUSE (anomaly-traced 2026-11-20): the RAW exponent is POSITIVE
-    # in the triu region (cumsum differences up to +320) -> exp = inf -> the
-    # forward masks it, but the MUL backward computes grad(0 at masked
-    # positions) * inf = NaN, poisoning every LoRA grad through the decoder
-    # backward. clamp(max=0) makes the masked operands finite: the forward is
-    # bit-identical (masked anyway) and the backward is 0*finite = 0.
-    decay_mask = (g.unsqueeze(-2) - g.unsqueeze(-3)).clamp(max=0.0).exp().float()
-    attn = -(k_beta.unsqueeze(-2) * key.unsqueeze(-3) * decay_mask).sum(dim=-1) \
-        .masked_fill(mask, 0)
-    for i in range(1, chunk_size):
-        row = attn[..., i, :i].clone()
-        sub = attn[..., :i, :i].clone()
-        attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
-
-    attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
-    value = attn @ v_beta
-    k_cumdecay = attn @ (k_beta * g.exp())
+    # V10.4 128k (2026-11-24, .95 second-run OOM site): the decay_mask and
+    # intra-chunk attention were materialized for ALL chunks at once as
+    # [B, H, n_chunks, ch, ch, dk] fp32 = ~16GB/card at S=131072. Every op
+    # below is per-chunk (the only cross-chunk coupling is the SEQUENTIAL
+    # recurrent state, already a per-chunk loop) — so the 6-D precompute is
+    # BLOCKED over chunks (GLM53_V10_KDA_BLOCK chunks per block): identical
+    # math at ~0.3GB/block instead of 16GB, and the block keeps the
+    # chunk-vectorized attention recursion (64 python iters per block, same
+    # iteration count as the original's whole-sequence recursion).
+    BLK = int(os.environ.get("GLM53_V10_KDA_BLOCK", "64"))
+    USE_SCAN = os.environ.get("GLM53_V10_KDA_SCAN", "1") == "1"
+    mask_inter = torch.triu(torch.ones(chunk_size, chunk_size,
+                                        dtype=torch.bool, device=query.device),
+                             diagonal=1)
+    eye = torch.eye(chunk_size, dtype=query.dtype, device=query.device)
+    if USE_SCAN:
+        core_attn_out = _kda_scan_forward(
+            query, key, value, g, beta, k_beta, v_beta, n_chunks,
+            chunk_size, mask, mask_inter, eye, BLK)
+        core_attn_out = core_attn_out.reshape(
+            core_attn_out.shape[0], core_attn_out.shape[1], -1,
+            core_attn_out.shape[-1])
+        core_attn_out = core_attn_out[:, :, :sequence_length]
+        core_attn_out = core_attn_out.transpose(1, 2).contiguous() \
+            .to(initial_dtype)
+        return core_attn_out
 
     last_recurrent_state = torch.zeros(
         batch_size, num_heads, k_head_dim, value.shape[-1], dtype=value.dtype,
@@ -108,25 +207,49 @@ def kda_chunk_forward(query, key, value, g, beta, chunk_size=64):
     )
     core_attn_out = torch.zeros_like(value)
 
-    mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool,
-                                 device=query.device), diagonal=1)
-    for i in range((sequence_length + pad_size) // chunk_size):
-        q_i = query[:, :, i]
-        k_i = key[:, :, i]
-        v_i = value[:, :, i]
-        g_i = g[:, :, i]
+    for b0 in range(0, n_chunks, BLK):
+        b1 = min(b0 + BLK, n_chunks)
+        g_blk = g[:, :, b0:b1]                                  # [B,H,nb,ch,dk]
+        decay_mask = (g_blk.unsqueeze(-2) - g_blk.unsqueeze(-3)) \
+            .clamp(max=0.0).exp().float()                       # [B,H,nb,ch,ch,dk]
+        # NAN ROOT CAUSE (anomaly-traced 2026-11-20): the RAW exponent is
+        # POSITIVE in the triu region (cumsum differences up to +320) ->
+        # exp = inf -> the forward masks it, but the MUL backward computes
+        # grad(0 at masked positions) * inf = NaN, poisoning every grad
+        # through the decoder backward. clamp(max=0) makes the masked
+        # operands finite: the forward is bit-identical (masked anyway) and
+        # the backward is 0*finite = 0.
+        k_blk = key[:, :, b0:b1]
+        attn = -(k_beta[:, :, b0:b1].unsqueeze(-2) * k_blk.unsqueeze(-3)
+                 * decay_mask).sum(dim=-1) \
+            .masked_fill(mask, 0)                               # [B,H,nb,ch,ch]
+        for i in range(1, chunk_size):
+            row = attn[..., i, :i].clone()
+            sub = attn[..., :i, :i].clone()
+            attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
 
-        attn_inter = (q_i * g_i.exp()) @ last_recurrent_state
-        attn_intra = (q_i.unsqueeze(-2) * k_i.unsqueeze(-3) * decay_mask[:, :, i]) \
-            .sum(dim=-1).masked_fill(mask, 0)
-        v_prime = k_cumdecay[:, :, i] @ last_recurrent_state
-        v_new = v_i - v_prime
+        attn = attn + eye
+        v_att = attn @ v_beta[:, :, b0:b1]                      # per-chunk attn@v
+        k_cumdecay = attn @ (k_beta[:, :, b0:b1] * g_blk.exp()) # [B,H,nb,ch,Dv]
 
-        core_attn_out[:, :, i] = attn_inter + attn_intra @ v_new
-        last_recurrent_state = (
-            last_recurrent_state * g_i[:, :, -1].exp().unsqueeze(-1)
-            + (k_i * (g_i[:, :, -1:] - g_i).exp()).transpose(-1, -2) @ v_new
-        )
+        for j in range(b0, b1):
+            jj = j - b0
+            q_j = query[:, :, j]
+            k_j = k_blk[:, :, jj]
+            g_j = g[:, :, j]
+
+            attn_inter = (q_j * g_j.exp()) @ last_recurrent_state
+            attn_intra = (q_j.unsqueeze(-2) * k_j.unsqueeze(-3)
+                          * decay_mask[:, :, jj]) \
+                .sum(dim=-1).masked_fill(mask_inter, 0)
+            v_prime = k_cumdecay[:, :, jj] @ last_recurrent_state
+            v_new = v_att[:, :, jj] - v_prime
+
+            core_attn_out[:, :, j] = attn_inter + attn_intra @ v_new
+            last_recurrent_state = (
+                last_recurrent_state * g_j[:, :, -1].exp().unsqueeze(-1)
+                + (k_j * (g_j[:, :, -1:] - g_j).exp()).transpose(-1, -2) @ v_new
+            )
 
     core_attn_out = core_attn_out.reshape(
         core_attn_out.shape[0], core_attn_out.shape[1], -1, core_attn_out.shape[-1])

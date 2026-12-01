@@ -20,8 +20,10 @@ q_b/kv_b Column (head-split), o_proj Row, indexer replicated. Correct at any
 TP — V8's lora-Column gap (mapping §8.8) avoided by construction.
 """
 import math
+import os
 
 import torch
+from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
 from megatron.core import tensor_parallel
 from megatron.core.transformer.module import MegatronModule
@@ -127,23 +129,41 @@ def fused_qk_topk_kpool_causal(q, k, weights, index_topk, pool_size,
 
     # A pool is causal for query t iff its LAST token < causal_ends[t].
     pool_last = pool_token_base + (pool_size - 1)          # [num_pools]
-    index_scores = _compute_index_scores(q, weights, k_pooled, use_relu=use_relu)
-    if num_pools > 0:
-        # [B, sq, num_pools]; mask pools whose last token >= query bound
-        pool_valid = pool_last.view(1, 1, -1) < ce.view(batch, sq, 1)
-        index_scores = index_scores.masked_fill(~pool_valid, float("-inf"))
+    # V10.4 128k (2026-11-24, .95 run-4 OOM: einsum 'sbhd,tbd->sbht' over
+    # ALL queries materializes [sq, b, h, num_pools] fp32 = 512GiB/card at
+    # S=131072, pool_size=4 -> 32768 pools, h=32). Every query row is
+    # independent -> query-blocked scoring + topk (GLM53_V10_IDX_CHUNK rows
+    # per block): identical math at ~2.5GB transient.
+    budget = index_topk // pool_size
+    k_fp32 = k_pooled.float()                              # [num_pools, b, hd]
 
-        budget = index_topk // pool_size
+    if num_pools > 0:
         select_k = min(budget, num_pools)
-        topk_scores, pool_topk = index_scores.topk(select_k, dim=-1)
-        pool_topk = pool_topk.masked_fill(topk_scores == float("-inf"), -1)
-        if pool_topk.shape[-1] < budget:
-            pad = torch.full(index_scores.shape[:-1] + (budget - pool_topk.shape[-1],),
-                             -1, dtype=torch.int64, device=index_scores.device)
-            pool_topk = torch.cat([pool_topk, pad], dim=-1)
+        pool_topk = torch.empty(batch, sq, budget, dtype=torch.int64,
+                                device=q.device)
+        CH = int(os.environ.get("GLM53_V10_IDX_CHUNK", "512"))
+        for i0 in range(0, sq, CH):
+            sl = slice(i0, min(i0 + CH, sq))
+            scores = torch.einsum('sbhd,tbd->sbht', q[sl].float(), k_fp32)
+            if use_relu:
+                scores.relu_()
+            scores = scores * weights[sl].unsqueeze(-1).float()
+            idx = scores.sum(dim=2).transpose(0, 1)          # [b, ch, sk]
+            # [B, ch, num_pools]; mask pools whose last token >= query bound
+            pool_valid = pool_last.view(1, 1, -1) < ce[:, sl].view(batch, -1, 1)
+            idx = idx.masked_fill(~pool_valid, float("-inf"))
+
+            topk_scores, blk_topk = idx.topk(select_k, dim=-1)
+            blk_topk = blk_topk.masked_fill(topk_scores == float("-inf"), -1)
+            if blk_topk.shape[-1] < budget:
+                pad = torch.full(idx.shape[:-1]
+                                 + (budget - blk_topk.shape[-1],),
+                                 -1, dtype=torch.int64, device=idx.device)
+                blk_topk = torch.cat([blk_topk, pad], dim=-1)
+            pool_topk[:, sl] = blk_topk
     else:
-        pool_topk = torch.full(index_scores.shape[:-1] + (index_topk // pool_size,),
-                               -1, dtype=torch.int64, device=index_scores.device)
+        pool_topk = torch.full((batch, sq, index_topk // pool_size),
+                               -1, dtype=torch.int64, device=q.device)
 
     rows = pool_topk.shape[0] * pool_topk.shape[1]
     pool_flat = pool_topk.reshape(rows, -1)
@@ -259,6 +279,96 @@ class V10DSAIndexer(MegatronModule):
         return sd
 
 
+class _IdxSelGatherKV(torch.autograd.Function):
+    """index_select replacement for t3[hsl, g0] (advanced indexing).
+
+    NPU's advanced __getitem__ with an index tensor runs at ~1.9GB/s
+    while index_select on the flattened view saturates ~145GB/s — 76x
+    on the operand size measured 2026-11-27 (.95 rig, trainer shapes
+    H=2/nk=2050/dq=128/CH=256: chunk body 571ms -> ~10ms, 57x; fwd
+    gather 270.8ms -> 0.9ms, legacy-exact bwd index_put_ 4.2ms).
+
+    Backward = the EXACT op the legacy advanced-indexing autograd uses
+    — index_put_((expanded-arange, expanded-g0), go, accumulate=True) —
+    proven BITWISE-IDENTICAL to the legacy grad on a duplicate-heavy
+    CPU probe (scripts/v10/tests/probe_legacy_backward.py C1 maxdiff
+    0.0) so gradient accumulation order (fp32 rounding under duplicate
+    indices) is preserved bit-for-bit.
+    """
+
+    @staticmethod
+    def forward(ctx, t3, g0, h0, h1):
+        S = t3.shape[1]
+        hoff = torch.arange(h0, h1, device=g0.device) * S
+        idx = (g0.reshape(1, -1) + hoff.view(-1, 1)).reshape(-1)
+        out = t3.reshape(-1, t3.shape[-1]).index_select(0, idx) \
+                 .view(h1 - h0, g0.shape[0], g0.shape[1], t3.shape[-1])
+        ctx.save_for_backward(g0)
+        ctx.dims = (h0, h1, tuple(t3.shape))
+        return out
+
+    @staticmethod
+    def backward(ctx, go):
+        g0, = ctx.saved_tensors
+        h0, h1, tshape = ctx.dims
+        g = torch.zeros(tshape, dtype=go.dtype, device=go.device)
+        ar = torch.arange(h0, h1, device=g0.device)
+        ii = ar.view(-1, 1, 1).expand(go.shape[0], go.shape[1],
+                                      go.shape[2])
+        jj = g0.unsqueeze(0).expand(go.shape[0], go.shape[1], go.shape[2])
+        g.index_put_((ii, jj), go, accumulate=True)
+        return g, None, None, None
+
+
+def _fast_gather_kv(t3, g0, hsl):
+    """_IdxSelGatherKV adapter preserving the h-slice call shape."""
+    return _IdxSelGatherKV.apply(t3, g0, hsl.start, hsl.stop)
+
+
+def _dsa_sparse_chunk(q_sl, k3, v3, idx, i0, cend, hs, scale, v_dtype, H, vd):
+    """One query-chunk of the V10.5 gathered-sparse DSA path.
+
+    V10.5-memfix-v2 (2026-11-27): called under torch.utils.checkpoint
+    (non-reentrant) per chunk by V10DSAAttention.forward. The einsum
+    backward RETAINS its fp32 kg operand (~1.03G/chunk at CH=512, plus
+    vg ~0.5G) — v1's h-slicing split the transient but NOT the retained
+    total, so the bwd-recompute OOM'd on both machines (58.31G base +
+    retained kg > the 61.27G die; .95 08:30 old code, .96 09:23 v1 at
+    v10_dsa.py:422 with 59.06G + 514MB). Under the checkpoint kg/vg are
+    RECOMPUTED in backward (identical values, standard autograd ops) —
+    bit-identical gradients — and per-chunk retention drops to ~0.5MB.
+    All ops below are byte-identical to the v1 loop body.
+    """
+    sl = slice(i0, cend)
+    ch = cend - i0
+    gidx = torch.cat([idx[:, sl].clamp(min=0),
+                      torch.zeros(1, ch, 1, dtype=idx.dtype,
+                                  device=idx.device)], dim=-1)
+    g0 = gidx[0]                                        # [ch, nk]
+    qf = q_sl[:, 0].permute(1, 0, 2).float()            # [h, ch, dq]
+    nk = g0.shape[-1]
+    scores = torch.empty((H, ch, nk), dtype=torch.float32,
+                         device=qf.device)
+    out_blk = torch.empty((H, ch, vd), dtype=v_dtype, device=qf.device)
+    for h0 in range(0, H, hs):
+        hsl = slice(h0, min(h0 + hs, H))
+        # gather+upcast per head-slice: [hs, ch, nk, qk]
+        # (index_select path — see _fast_gather_kv: 76x the advanced
+        # indexing on NPU, bitwise-identical data movement)
+        kg = _fast_gather_kv(k3, g0, hsl).float()
+        scores[hsl] = torch.einsum(
+            'hcd,hcnd->hcn', qf[hsl], kg) * scale
+    # invalid (originally -1) slots: their clamped key 0 participates
+    # with its real score — exactly the dense path's semantics
+    # (scatter-0.0-at-key-0), no extra masking.
+    probs = torch.softmax(scores, dim=-1).to(v_dtype)
+    for h0 in range(0, H, hs):
+        hsl = slice(h0, min(h0 + hs, H))
+        vg = _fast_gather_kv(v3, g0, hsl)               # [hs, ch, nk, vd]
+        out_blk[hsl] = torch.einsum('hcn,hcnd->hcd', probs[hsl], vg)
+    return out_blk
+
+
 class V10DSAAttention(MegatronModule):
     """GLM Flash DSA attention (MLA nope-only, unabsorbed explicit k/v).
 
@@ -341,9 +451,76 @@ class V10DSAAttention(MegatronModule):
                 causal_ends = torch.arange(1, sq + 1, device=x.device)
         topk = self.indexer(x, q_resid, causal_ends)          # [B,S,topk+3] int32
 
-        # sparse attention over selected keys (fp32 softmax; NPU bool-mask rule
-        # applies to masked_fill)
+        # V10.4 128k (2026-11-24): the original dense-with-mask path
+        # materializes [B,h,S,sk] fp32 scores (275GiB/card at S=131072) —
+        # only viable for small S. Math-identical gathered-sparse path for
+        # large S (GLM53_V10_DSA_SPARSE_MIN, default 32768): softmax over
+        # the selected keys (+ the clamped key-0 column, see scatter note
+        # below) equals softmax over the full row with -inf elsewhere.
+        SPARSE_MIN = int(os.environ.get("GLM53_V10_DSA_SPARSE_MIN", "32768"))
         sk = k_nope.shape[0]
+        if sq > SPARSE_MIN:
+            if bsz != 1:
+                raise NotImplementedError(
+                    "gathered sparse DSA path is B=1 (trainer contract)")
+            # Scatter-0.0-only semantics preserved WITHOUT the [B,S,sk] -inf
+            # tensor (68.7GiB at S=131072): the gathered set per row = the
+            # topk indices (clamped, so invalid -1 slots point at key 0)
+            # PLUS an explicit key-0 column, each contributing its real
+            # score — exactly the dense path's row content.
+            idx = topk.clamp(min=0).to(torch.long)
+
+            out = torch.empty(sq, self.tp_heads * self.v_head_dim,
+                              dtype=v.dtype, device=x.device)
+            # key-0 column appended per row: the clamped -1 slots all point
+            # at key 0, so the gathered set must contain it for the softmax
+            # to match the dense path exactly.
+            CH = int(os.environ.get("GLM53_V10_ATTN_CHUNK", "512"))
+            # B=1: [S,1,h,d] -> [h,S,d] (permute views, no copies)
+            v3 = v[:, 0].permute(1, 0, 2)                     # [h, S, vd]
+            k3 = k_nope[:, 0].permute(1, 0, 2)                # [h, S, qk]
+            # V10.5-memfix (2026-11-27, 96 Arm-1 OOM at old line 398): the
+            # single-shot gather + fp32 upcast [h, ch, nk, qk] peaks at
+            # ~1.5G per transient (bf16 gather ~0.5G + fp32 cast ~1.0G) and
+            # hit the 61G die wall inside the backward recompute. Both
+            # einsums contract per-(h, c) rows — h is a pure batching axis —
+            # so slicing the gather/cast/einsum over h is BIT-IDENTICAL
+            # (same operand values, same per-element reductions) while
+            # capping the transient at HS heads instead of all H.
+            # GLM53_V10_DSA_HSLICE: heads per slice (default 1; 0 = all =
+            # legacy single-shot behavior).
+            HS = int(os.environ.get("GLM53_V10_DSA_HSLICE", "1"))
+            H = k3.shape[0]
+            HS = H if HS <= 0 else min(HS, H)
+            # V10.5-memfix-v2: wrap each chunk in a checkpoint — the einsum
+            # backward would otherwise RETAIN the fp32 kg (~1.03G/chunk at
+            # CH=512) + vg (~0.5G), which OOM'd the bwd-recompute (see
+            # _dsa_sparse_chunk docstring).
+            # GLM53_V10_DSA_RECHECKPOINT: 1 = non-reentrant (default),
+            # 2 = reentrant (fallback), 0 = off (v1 behavior).
+            # use_reentrant=False matters under mcore's outer (reentrant)
+            # checkpoint: the fwd runs with grad disabled there and the
+            # reentrant variant would refuse; nr passes through cleanly.
+            RE_CK = os.environ.get("GLM53_V10_DSA_RECHECKPOINT", "1")
+            _nr = RE_CK != "2"
+            for i0 in range(0, sq, CH):
+                sl = slice(i0, min(i0 + CH, sq))
+                if RE_CK != "0":
+                    out_blk = _torch_checkpoint(
+                        _dsa_sparse_chunk, q[sl], k3, v3, idx, i0, sl.stop,
+                        HS, self.softmax_scale, v.dtype, H, self.v_head_dim,
+                        use_reentrant=_nr)
+                else:
+                    out_blk = _dsa_sparse_chunk(
+                        q[sl], k3, v3, idx, i0, sl.stop, HS,
+                        self.softmax_scale, v.dtype, H, self.v_head_dim)
+                out[sl] = out_blk.permute(1, 0, 2).reshape(
+                    sl.stop - sl.start, self.tp_heads * self.v_head_dim)
+            out = out.unsqueeze(1)                             # [sq, 1, H]
+            out, bias = self.o_proj(out)
+            return out, bias
+
+        # dense-with-mask path (small S — unit-tested bit-identical)
         neg = torch.full((bsz, sq, sk), float("-inf"), dtype=torch.float32,
                          device=x.device)
         # Scatter 0.0 ONLY (never -inf): invalid slots are all -1 -> clamp to 0,

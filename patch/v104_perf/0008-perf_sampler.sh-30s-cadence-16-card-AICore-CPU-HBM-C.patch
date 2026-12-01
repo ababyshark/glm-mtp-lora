@@ -1,0 +1,76 @@
+From 5f0745446740be58a162cbeb75e7680ce01d2268 Mon Sep 17 00:00:00 2001
+From: EDY <edy@glm-work.local>
+Date: Fri, 27 Nov 2026 17:02:24 +0800
+Subject: [PATCH 08/10] =?UTF-8?q?perf=5Fsampler.sh=20(30s=20cadence,=2016-?=
+ =?UTF-8?q?card=20AICore/CPU/HBM=20CSV=20+=20raw=20archive)=20=E2=80=94=20?=
+ =?UTF-8?q?the=20observability=20fix=20from=20user's=20audit=20'no=20perio?=
+ =?UTF-8?q?dic=20sampling=20no=20numerical=20records';=20first=20full-flee?=
+ =?UTF-8?q?t=20reading:=20all=2016=20cards=2096-97%=20AICore,=20storm=20co?=
+ =?UTF-8?q?mprehensively=20dead?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ deploy/perf_sampler.sh | 35 +++++++++++++++++++++++++++++++++++
+ docs/V10_TRAIN.md      |  2 +-
+ 2 files changed, 36 insertions(+), 1 deletion(-)
+ create mode 100644 deploy/perf_sampler.sh
+
+diff --git a/deploy/perf_sampler.sh b/deploy/perf_sampler.sh
+new file mode 100644
+index 0000000..527a4bb
+--- /dev/null
++++ b/deploy/perf_sampler.sh
+@@ -0,0 +1,35 @@
++#!/bin/bash
++# perf_sampler.sh — 30s-cadence training observability (ledger #26 fix).
++# The user's audit: "no periodic sampling, no numerical records" — this
++# builds exactly that. Runs on the .92 HOST (npu-smi + docker access).
++# Output: /data/v104/perf/samples.csv (ts, loglines, worker CPU%,
++# per-card AICore%, per-card HBM-used) + npu_raw.log (full npu-smi text,
++# the parse fallback if column guesses drift).
++# Cheap: one npu-smi + one docker-exec ps per 30s.
++
++D=/data/v104/perf
++CSV=$D/samples.csv
++RAW=$D/npu_raw.log
++L=/data/v104/glm-mtp-lora/logs/v104_train_95.log
++mkdir -p "$D"
++[ -f "$CSV" ] || echo "ts,loglines,worker_cpu_pct,aicore_percard,hbm_used_mb_percard" >> "$CSV"
++
++while true; do
++    ts=$(date +%s)
++    ll=$(wc -l < "$L" 2>/dev/null || echo 0)
++    cpu=$(docker exec glm53-train-v104 bash -c \
++        "ps -eo pcpu,args | grep v10_trainer | grep -v grep | \
++         awk '{s+=\$1; n++} END {if (n) printf \"%.0f\", s/n; else print 0}'" \
++        2>/dev/null || echo -1)
++    npu_out=$(npu-smi info 2>/dev/null)
++    # per-card rows = the lines carrying the PCI bus address; field $7
++    # after the address = AICore util %, $12 = HBM used (with trailing /)
++    ai=$(echo "$npu_out" | grep "0000:" | awk '{print $7}' | paste -sd, -)
++    hb=$(echo "$npu_out" | grep "0000:" | awk '{gsub(/\//, "", $12); print $12}' | paste -sd, -)
++    echo "$ts,$ll,${cpu:- -1},${ai:- -1},${hb:- -1}" >> "$CSV"
++    {
++        echo "===== ts=$ts"
++        echo "$npu_out"
++    } >> "$RAW"
++    sleep 30
++done
+diff --git a/docs/V10_TRAIN.md b/docs/V10_TRAIN.md
+index 543c3fa..07080e7 100644
+--- a/docs/V10_TRAIN.md
++++ b/docs/V10_TRAIN.md
+@@ -149,7 +149,7 @@ CP 策略：250/500/750/1000；续训 --load-cp ...cp{N}_rank{rank}.pt
+ | 21 | **grouped 专家三连 bug（接线冒烟检获）**：① `_grouped_fc` 对 [in,out] 转置存储参数做了 `bmm(x, w.transpose)`（期望 [out,in]）——fc2 形状必炸、fc1 仅因单测 H=fc1_out 巧合潜伏（真实 7168/256 必炸）；修复 = 去 transpose。② dispatcher `tokens_per_expert` 在 CPU 与 NPU 张量混算；修复 = `tpe.to(device)` + max_t 取 CPU 值免同步。③ **TP 双重 reduce**：RowParallelLinear 专家路径 `explicit_expert_comm=True` 跳过内部 reduce（layers.py:1341），combine 由 dispatcher `token_combine` 的 reduce-scatter 负责——grouped 模块自己又 reduce 一次 = 16× 过冲 → 饱和 → baseline CE 10.8（均匀随机）。修复 = 删手动 reduce。**终审锚点：grouped baseline eval 与 sequential 逐位对拍**（D1 accept 0.7140 = 0.7140，CE 1.3551 vs 1.3749 = bmm 求和序容差） | ✅ 修（2026-11-21） |
+ | 22 | **grouped pad+bmm 性能倒退（裁决：默认关）**：chunk 扫描 64/256/512 稳态 dec=43/35/33s vs 顺序 25-28s——pad/gather/scatter 工作区流量（[E,chunk,H] 全物化，偏斜下 E×chunk×H ≫ T×H）> 省下的 ~24k launch。正确性 ✓（chunk 间 loss/gnorm 逐位一致 + baseline 对拍）但慢 15-20%。**裁决：GLM53_V10_GROUPED 旋钮保留默认 OFF，长跑用顺序路径**；真修复 = npu_grouped_matmul（op 无注册 backward，需自定义 autograd.Function）→ ✅ **V11 已落地（#25）** | ✅ 结案（V11 刀落地） |
+ | 25 | **V11 grouped-mm 落地 + 社区对照修正（2026-11-27）**：`v10_grouped_mm.py`（commit ec84989）= V10GroupedExpertsMM 子类化 pad+bmm 模块（共享 [E,k,n] 布局与 fill 路径），仅换 `_grouped_fc` → npu_grouped_matmul；自定义 `_GroupedMMFn` 补 dx（同算子转置视图反乘，非连续视图实测可入算子，回退循环零触发）。门禁：CPU 5/5（mock 逐位）+ NPU A/B（fwd rel 4.9e-3 / dx 3.3e-3）+ 真几何微基准 **5.40×**（E=288 H=6144 f=2048 T=32768：139.1ms→25.8ms，模块级）；算子姿势坑（pybind 报错才暴露 schema）：**x 与 weight 都是列表**（weight=[3D张量]）、**nn.Parameter 必须 .detach() 解包**。**社区对照修正（用户追问触发）**：① MindSpeed **核心库**（AtomGit Ascend/MindSpeed ≠ MindSpeed-LLM，调研盲区）有公开 `mindspeed/ops/grouped_matmul.py` = 同款 autograd.Function（dx 同技巧；**dw 用 group_type=2 反轴姿势**：[inp.T] 当 x、[grad_output] 当 weight、k 轴分组——#22 旧结论"dw 不可行"系探测姿势单一所致，过度概括，将来全参数 MTP+融合可抄此姿势）；② MindSpeed-LLM 的 --moe-grouped-gemm **必须 --transformer-impl transformer_engine**（mcore 分组实现只在 TE 后端，local 从未实现即 backends.py L136）——内核劫持为 npu_gmm 融合算子（带 GMM+ADD wgrad 累加）；我们走 local 3 行 spec swap 免 TE shim；③ 他们性能表印证 #22 物理：ffn=32768 倒退 -5.3%、4096 +8.6%、16专家/卡 +44%——分组只在"专家小/每卡多"发射受限区间赢，我们是 288 专家 f=2048 正中收益区。**我们的差异化**：冻结专家 ⇒ 砍 dw（省反轴调用 + 大声守卫拦全参数误用）+ local 零依赖 + 双变体共用 fill + 自有验证门禁 | ✅ 已上线（.92 首跑中） |
+-| 26 | **V11 之后瓶颈在哪（2026-11-27 立项，用户点名记录）**：#17 的发射风暴画像（143% CPU vs AICore 1-5%，MoE 24k + KDA 5.4k + 其他 3k）是**刀前证据**；V11 后 MoE 段 → ~600 发射（24k 的 2.5%），画像必然迁移但**新瓶颈未测**。候选排序（按刀前份额）：① KDA chunk 5.4k（余下最大发射源）；② teacher 逐层流式（run-18：fwd 峰 ~10G，流式读时间 = 带宽界）；③ attention 切块（ATTN_CHUNK=256 → 512 段/层）；④ CE chunk=128；⑤ K=5 MTP 链串行；⑥ hqueue cephfs 读；⑦ **NPU 真实计算成为瓶颈（健康态：风暴解除后 AICore 转起来——这是好结局不是问题）**。**测量计划**：(a) 步中采样 AICore%/CPU%（领先指标：CPU↓+AICore↑=风暴解除，当前 16:50 首采：worker 108% CPU，AICore 解析待修——npu-smi 列解析 awk 未对齐）；(b) py-spy top 定位 host 时间去向；(c) 训练日志的阶段墙钟；(d) step1 完整墙钟 vs .96 基准。**已知障碍：ph 计时器在真实路径是死的（#backlog）**——先修观测或直接 py-spy。首个 e2e 数值信号：**h0 质量门 CE=1.3024 = 健康带（~2-4）**——teacher 45 层前向（含全部 V11 MoE 层）正常，容差级算子未伤教师 | 🔍 调查中（step1 落地后定论） |
++| 26 | **V11 之后瓶颈在哪（2026-11-27 立项，用户点名记录）**：#17 的发射风暴画像（143% CPU vs AICore 1-5%，MoE 24k + KDA 5.4k + 其他 3k）是**刀前证据**；V11 后 MoE 段 → ~600 发射（24k 的 2.5%），画像必然迁移但**新瓶颈未测**。候选排序（按刀前份额）：① KDA chunk 5.4k（余下最大发射源）；② teacher 逐层流式（run-18：fwd 峰 ~10G，流式读时间 = 带宽界）；③ attention 切块（ATTN_CHUNK=256 → 512 段/层）；④ CE chunk=128；⑤ K=5 MTP 链串行；⑥ hqueue cephfs 读；⑦ **NPU 真实计算成为瓶颈（健康态：风暴解除后 AICore 转起来——这是好结局不是问题）**。**测量计划**：(a) 步中采样 AICore%/CPU%（领先指标：CPU↓+AICore↑=风暴解除，当前 16:50 首采：worker 108% CPU，AICore 解析待修——npu-smi 列解析 awk 未对齐）；(b) py-spy top 定位 host 时间去向；(c) 训练日志的阶段墙钟；(d) step1 完整墙钟 vs .96 基准。**已知障碍：ph 计时器在真实路径是死的（#backlog）**——先修观测或直接 py-spy。首个 e2e 数值信号：**h0 质量门 CE=1.3024 = 健康带（~2-4）**——teacher 45 层前向（含全部 V11 MoE 层）正常，容差级算子未伤教师。**观测基建（2026-11-27 17:01，用户审计"无定期采样无数值记录"触发）**：`deploy/perf_sampler.sh` 落地并常驻 .92 宿主机——30s 周期采 worker CPU + 16 卡 AICore% + HBM → `/data/v104/perf/samples.csv` + 原始 npu-smi 全文存 `npu_raw.log`（列解析漂移的兜底）；**首采全卡 96-97% AICore / CPU 125%**——风暴解除从"单点证据"升级为"全舰队时间序列"；此后每个 run 默认带完整画像，18:13 以 step1 全程 CSV 裁决 #26 候选排序 | 🔍 调查中（step1 落地后定论） |
+ | 24 | **评测 tokenization 失配（检获于分组评测核查）**：d15 矩阵（含历史 eh 审计）用的 ce16p ids 是**无 system 段**的 tokenize 管线（882 tok），而训练消费的是 LF 模板形式（`<|system|>Reasoning Effort: Max`，cutoff 1024）——分布轻度漂移。d15 数字内部自洽但与训练形式不完全一致；分组评测改用训练忠实 tokenization（train_ds[ds_idx]），**两套数字不可横向对比**。已验证 train_ds 与 jsonl 同序（30000 条，ds[0]=jsonl[0]）
+ | 23 | **EVAL-FIXED off-by-one（#19 修复引入）**：`_fixed_diag` 循环 `range(0, logits.shape[0]-1, 256)` 只约束起点——末块 `logits[768:1024]` 取满 256 行而 `tgt=input_ids[0,1:]` 只有 1023 → `am==tgt` 广播 1024 vs 1023 爆炸。首跑进程（内存=旧代码）不崩；续跑进程（新代码）每 10 步 16 连炸——**非致命包装按设计兜住，训练无损**，train-batch diag（真信号）完好。修复 = 循环以 tgt 长度为准 + end 钳位 + am reshape(-1)。教训：**"下次启动生效"的修复必须带着自己的回归测试**（#19 无测试→#23 引入） | ✅ 修（2026-11-21，下次启动生效） |
+ 
+-- 
+2.56.0.windows.4
+
