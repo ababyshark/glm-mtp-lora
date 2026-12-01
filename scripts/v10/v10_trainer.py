@@ -335,6 +335,45 @@ def _install_teacher_stream(model):
     return st
 
 
+def _load_h_dump(queue, ids_b, row_id):
+    """V10.4: precomputed teacher dec from the 96 vllm dump queue.
+
+    File contract (the dump client renames atomically after the vllm
+    connector writer closes — existence == complete):
+      {queue}/h_row_{row_id:06d}.safetensors
+        hidden_states [S, H]  post final-norm (model dtype)
+        token_ids [S]         must equal the batch ids bitwise
+    Returns [S, B=1, H] on ids_b.device, or None so the caller falls
+    back to the inline teacher (training never blocks on the queue).
+    """
+    if not queue or row_id is None or ids_b.shape[0] != 1:
+        return None
+    path = os.path.join(queue, f"h_row_{int(row_id):06d}.safetensors")
+    if not os.path.exists(path):
+        return None
+    try:
+        from safetensors.torch import load_file as _st_load
+        sd = _st_load(path)
+        tok, h = sd.get("token_ids"), sd.get("hidden_states")
+        if tok is None or h is None:
+            return None
+        S = ids_b.shape[1]
+        # real-file shape: connector writes (S, 1, H) (KV slot's
+        # singleton head dim) — squeeze before the contract check;
+        # (S, H) test-convention files still pass (2026-11-26 fix:
+        # 10/10 real files were silently rejected -> inline fallback)
+        if h.dim() == 3 and h.shape[1] == 1:
+            h = h[:, 0, :]
+        if int(tok.numel()) != S or tuple(h.shape) != (S, h.shape[-1]):
+            return None
+        if not torch.equal(tok.to(ids_b.device).long(), ids_b[0]):
+            return None
+        h = h.to(device=ids_b.device)
+        return h.view(S, 1, h.shape[-1])
+    except Exception:
+        return None
+
+
 def _chain_ce_loss(model, batch, cfg):
     """V10.4 loss — β-weighted K-step chain CE (chenhao kv_sequence
     alignment, user directive 2026-11-24) on the MTP-ONLY surface.
@@ -374,11 +413,34 @@ def _chain_ce_loss(model, batch, cfg):
         raise RuntimeError(f"seq_len {S} too short for K={K} chain")
     # ---- frozen teacher forward (no_grad — the backbone is the training
     # BASE, not a trainee; also frees the 45-layer activations immediately)
-    with torch.no_grad():
-        emb = model.embedding(input_ids=ids_b, position_ids=pos_b)
-        emb = emb[0] if isinstance(emb, tuple) else emb
-        dec = model.decoder(hidden_states=emb, attention_mask=None)
-        dec = dec[0] if isinstance(dec, tuple) else dec          # [S, B, H]
+    # ---- V10.4 h-dump fast path (RESTORED 2026-11-30, V10_TRAIN §10.5.5):
+    # precomputed teacher dec from the 96 vllm dump queue
+    # (GLM53_V10_H_QUEUE). The 11-28 strip left only the inline streaming
+    # teacher — unvalidated on .92: h0 9.65 (arm B) / 11.03 (arm TV),
+    # both garbage. Bitwise token check below; a MISS with the queue set
+    # now RAISES (inline fallback known-broken here — loud death beats
+    # silent garbage; unset the env only for replay/tests).
+    _hq = os.environ.get("GLM53_V10_H_QUEUE", "")
+    _rid = batch.get("row_ids") if isinstance(batch, dict) else None
+    dec = None
+    if _hq:
+        dec = _load_h_dump(_hq, ids_b, _rid[0] if _rid else None)
+    if dec is not None:
+        model._hqueue_hits = getattr(model, "_hqueue_hits", 0) + 1
+        if not int(os.environ.get("RANK", "0")):
+            print(f"[hqueue] HIT win {_rid[0] if _rid else '?'} "
+                  f"(total {model._hqueue_hits})", flush=True)
+    else:
+        if _hq:
+            raise RuntimeError(
+                f"[hqueue] MISS win {_rid[0] if _rid else '?'} — stock gap "
+                f"or contract fail; inline teacher is KNOWN-BROKEN on .92 "
+                f"(h0~11, V10_TRAIN §10.5.5) — refusing silent garbage")
+        with torch.no_grad():
+            emb = model.embedding(input_ids=ids_b, position_ids=pos_b)
+            emb = emb[0] if isinstance(emb, tuple) else emb
+            dec = model.decoder(hidden_states=emb, attention_mask=None)
+            dec = dec[0] if isinstance(dec, tuple) else dec          # [S, B, H]
     # recompute-graph anchor (same contract as native_loss: mcore's full
     # recompute drops no-grad inputs from autograd — R8, the .34 04:10 run)
     h_prev = dec.detach()
@@ -416,7 +478,6 @@ def _chain_ce_loss(model, batch, cfg):
         # draft's causal context is untouched). B>1 with a mask falls back
         # to the full path (correct, memory-heavy — not our config).
         row_sel = mask_all is not None and ids_b.shape[0] == 1
-        mlogits_all = None
         for k in range(1, K + 1):
             ids_k = torch.roll(ids_b, shifts=-(k - 1), dims=-1)
             mtp_out = model.mtp(input_ids=ids_k, position_ids=pos_b,
@@ -426,6 +487,7 @@ def _chain_ce_loss(model, batch, cfg):
             d_k = torch.chunk(mtp_out, 1 + cfg.mtp_num_layers,
                               dim=0)[-1]          # [S,B,H] grad ✓
             acc_parts = []
+            _heavy = False
             if row_sel:
                 sel = torch.nonzero(mask_all[0, k:], as_tuple=False).squeeze(-1)
                 n_sel = int(sel.numel())
@@ -437,13 +499,55 @@ def _chain_ce_loss(model, batch, cfg):
                     h_prev = d_k
                     continue
                 d_sel = d_k[sel]                      # [n, B=1, H] grad ✓
-                logits_k, _ = model.output_layer(d_sel)
-                logits_k = logits_k[0] if isinstance(logits_k, tuple) \
-                    else logits_k
-                lg = logits_k.contiguous()            # [n, B, V/tp]
                 tgt = ids_b[0, sel + k].view(-1, 1).contiguous()  # [n, B]
-                ce_k = chunked_masked_vocab_ce(lg, tgt, None,
-                                                acc_out=acc_parts)
+                # ---- 2026-12-01 step-120 fix (V10_TRAIN §10.5.7): heavy
+                # windows (win 125187 masked=8752 = 13x pool median, two
+                # deterministic OOM deaths at 58.34G active) cannot fit
+                # the retained full-vocab fp32 CE graphs (~2.5MB/row ->
+                # ~74G needed). Row-chunk the (head+CE+TV) block with
+                # recompute-in-backward (v10_diag.head_ce_tv_recompute,
+                # pattern _TvRecomputeFn — NOT torch.utils.checkpoint).
+                # Windows <= _CH take the bit-identical fast path below;
+                # heavy math is IDENTICAL (same primitives per chunk,
+                # masked-mean reweighted by chunk row counts).
+                _CH = int(os.environ.get("GLM53_V10_LOSS_ROWS", "2048"))
+                _heavy = (n_sel > _CH
+                          and os.environ.get("GLM53_V10_LOSS_CHUNK", "1") == "1")
+                if _heavy:
+                    from v10_diag import head_ce_tv_recompute
+                    mref_k = None
+                    if tv_w > 0:
+                        with torch.no_grad():
+                            m_k, _ = model.output_layer(dec[sel + (k - 1)])
+                            mref_k = m_k[0] if isinstance(m_k, tuple) \
+                                else m_k
+                    ce_sum = tv_sum = None
+                    corr = tot = 0
+                    for c0 in range(0, n_sel, _CH):
+                        cN = min(c0 + _CH, n_sel)
+                        ce_c, tv_c, corr_c, tot_c = head_ce_tv_recompute(
+                            d_sel[c0:cN], tgt[c0:cN],
+                            mref_k[c0:cN] if mref_k is not None else None,
+                            model.output_layer, tv_w > 0)
+                        nc = cN - c0
+                        ce_sum = ce_c * nc if ce_sum is None \
+                            else ce_sum + ce_c * nc
+                        if tv_w > 0:
+                            tv_sum = tv_c * nc if tv_sum is None \
+                                else tv_sum + tv_c * nc
+                        corr += int(corr_c)
+                        tot += int(tot_c)
+                    ce_k = ce_sum / n_sel
+                    acc_parts.append((corr, tot))
+                    if tv_w > 0:
+                        tv_k = tv_sum / n_sel
+                else:
+                    logits_k, _ = model.output_layer(d_sel)
+                    logits_k = logits_k[0] if isinstance(logits_k, tuple) \
+                        else logits_k
+                    lg = logits_k.contiguous()            # [n, B, V/tp]
+                    ce_k = chunked_masked_vocab_ce(lg, tgt, None,
+                                                    acc_out=acc_parts)
             else:
                 logits_k, _ = model.output_layer(d_k)
                 logits_k = logits_k[0] if isinstance(logits_k, tuple) \
@@ -464,19 +568,32 @@ def _chain_ce_loss(model, batch, cfg):
             # ---- optional TV arm: teacher p at position t+k-1 (verifier
             # rows) vs draft q at t. Aligned row counts: n rows both sides.
             if tv_w > 0:
-                from v10_diag import chunked_vocab_tv
-                with torch.no_grad():
-                    if mlogits_all is None:
-                        mlogits_all, _ = model.output_layer(dec)
-                        mlogits_all = mlogits_all[0] if isinstance(
-                            mlogits_all, tuple) else mlogits_all
-                    if row_sel:
-                        mref = mlogits_all[sel + (k - 1)].contiguous()
-                        msk = None                     # rows pre-selected
-                    else:
-                        mref = mlogits_all[k - 1:k - 1 + lg.shape[0]]
-                        msk = mask if mask_all is not None else None
-                tv_k = chunked_vocab_tv(mref.contiguous(), lg, msk)
+                if _heavy:
+                    # tv_k already computed inside the chunk loop above
+                    # (teacher rows loaded once, sliced per chunk)
+                    pass
+                else:
+                    from v10_diag import chunked_vocab_tv
+                    # ---- 2026-11-30 OOM fix (V10_TRAIN §10.5.5): teacher
+                    # logits on ONLY the rows this k needs (~n rows), not a
+                    # full-length [S,1,V/tp] teacher-logit cache (2.47 GiB).
+                    # Step 34 broke the 61.27G ceiling: backward's 2.00 GiB
+                    # recompute alloc failed with 58.48G active / 778 MiB
+                    # free. Head is a per-row matmul -> identical math;
+                    # mirrors the draft side's per-k output_layer above.
+                    with torch.no_grad():
+                        if row_sel:
+                            mref, _ = model.output_layer(dec[sel + (k - 1)])
+                            mref = mref[0] if isinstance(mref, tuple) \
+                                else mref
+                            msk = None                     # rows pre-selected
+                        else:
+                            mref, _ = model.output_layer(
+                                dec[k - 1:k - 1 + lg.shape[0]])
+                            mref = mref[0] if isinstance(mref, tuple) \
+                                else mref
+                            msk = mask if mask_all is not None else None
+                    tv_k = chunked_vocab_tv(mref.contiguous(), lg, msk)
                 loss = loss + tv_w * w_k * tv_k
                 step_tv.append(float(tv_k.detach()))
             h_prev = d_k

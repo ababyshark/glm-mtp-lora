@@ -273,16 +273,10 @@ def chunked_masked_vocab_ce(logits_sharded, targets, mask=None, chunk=128,
     return total / max(n, 1)
 
 
-def chunked_vocab_tv(main_sharded, draft_sharded, mask=None, chunk=128):
-    """V10.4 TV-loss primitive (speculators d_TV, 2026-11-24):
-    d_TV(p, q) = 1 − Σ_v min(p_v, q_v) per position, MEAN over MASKED
-    positions. p = teacher (DETACHED, no grad), q = draft (grad ✓).
-
-    Serving-theory link: speculative acceptance α = Σ_v min(p_v, q_v) —
-    TV is the loss that optimizes the acceptance rate DIRECTLY (CE/KL only
-    bound it via Pinsker). xpress precedent: 0.1·CE + 0.9·TV.
-    Same chunk discipline as chunked_vocab_kl (no torch.utils.checkpoint).
-    main/draft [S, B, V/tp], aligned rows (caller owns any shift/roll)."""
+def _tv_value(main_sharded, draft_sharded, mask=None, chunk=128):
+    """value+graph path — the ORIGINAL chunked_vocab_tv body. Builds the
+    fp32 full-vocab softmax chunks IN THE GRAPH (p+q ~154MB/chunk saved
+    for min backward) — call via chunked_vocab_tv, not directly."""
     S = main_sharded.shape[0]
     total = None
     n = 0
@@ -308,3 +302,124 @@ def chunked_vocab_tv(main_sharded, draft_sharded, mask=None, chunk=128):
             else total + (tv * mk).sum()
         n += int(mk.sum())
     return total / max(n, 1)
+
+
+class _TvRecomputeFn(torch.autograd.Function):
+    """2026-11-30 OOM fix #2 (V10_TRAIN §10.5.5): the raw graph holds
+    fp32 full-vocab softmax chunks (p+q, ~154MB/chunk, ~3.85GB over
+    K=5 x ~625 rows) through backward — step-33/34 backward then failed
+    a 2.00 GiB recompute alloc at 58.48G active / 61.27G NPU, twice.
+    This Function saves ONLY the bf16 sharded inputs (~23MB per k,
+    ~160x less) and recomputes the chunk math inside backward (transient
+    peak ~770MB for ONE k, sequential over k). Math identical: the
+    recompute builds the exact same graph from the same bf16 inputs.
+    TP gathers replay in backward in deterministic chunk order — the
+    same discipline as mcore's own activation recompute (no
+    torch.utils.checkpoint, per the original design note)."""
+
+    @staticmethod
+    def forward(ctx, draft_sharded, main_sharded, mask, chunk):
+        ctx.save_for_backward(draft_sharded, main_sharded)
+        ctx.mask = mask
+        ctx.chunk = chunk
+        with torch.no_grad():
+            out = _tv_value(main_sharded, draft_sharded, mask, chunk)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        d_s, m_s = ctx.saved_tensors
+        with torch.enable_grad():
+            d = d_s.detach().requires_grad_(True)
+            val = _tv_value(m_s.detach(), d, ctx.mask, ctx.chunk)
+            (g,) = torch.autograd.grad(val, d, grad_out)
+        return g, None, None, None
+
+
+def chunked_vocab_tv(main_sharded, draft_sharded, mask=None, chunk=128):
+    """V10.4 TV-loss primitive (speculators d_TV, 2026-11-24):
+    d_TV(p, q) = 1 − Σ_v min(p_v, q_v) per position, MEAN over MASKED
+    positions. p = teacher (DETACHED, no grad), q = draft (grad ✓).
+
+    Serving-theory link: speculative acceptance α = Σ_v min(p_v, q_v) —
+    TV is the loss that optimizes the acceptance rate DIRECTLY (CE/KL only
+    bound it via Pinsker). xpress precedent: 0.1·CE + 0.9·TV.
+    2026-11-30: recompute-in-backward wrapper (_TvRecomputeFn) — value
+    path unchanged (_tv_value); backward-held memory ~160x smaller.
+    main/draft [S, B, V/tp], aligned rows (caller owns any shift/roll)."""
+    return _TvRecomputeFn.apply(draft_sharded, main_sharded, mask, chunk)
+
+
+def _head_ce_tv_value(d_rows, tgt_rows, mref_rows, head, tv_on, acc_out=None):
+    """value+graph path for the heavy-window row-chunk block: output_layer
+    on the chunk rows -> chunked_masked_vocab_ce (masked mean over the
+    chunk's rows) [+ _tv_value]. Called by _HeadCeTvRecomputeFn twice:
+    once no-grad (forward, with acc_out) and once grad-enabled (backward
+    recompute, acc_out=None). Same primitives as the fast path — only the
+    ROW COUNT differs (<= GLM53_V10_LOSS_ROWS)."""
+    lg, _ = head(d_rows)
+    lg = lg[0] if isinstance(lg, tuple) else lg
+    lg = lg.contiguous()                              # [c, B, V/tp]
+    ce = chunked_masked_vocab_ce(lg, tgt_rows, None, acc_out=acc_out)
+    tv = _tv_value(mref_rows, lg, None) if tv_on else None
+    return ce, tv
+
+
+class _HeadCeTvRecomputeFn(torch.autograd.Function):
+    """2026-12-01 step-120 fix (V10_TRAIN §10.5.7): heavy-window row-chunk
+    recompute for the (output_layer + CE [+ TV]) block. The fast path's
+    retained full-vocab fp32 CE graphs scale ~2.5MB/row — win 125187
+    (masked=8752, 13x pool median, two deterministic OOM deaths at
+    58.34G active) needed ~74G > 61.27G NPU. Pattern: _TvRecomputeFn
+    (custom Function, NOT torch.utils.checkpoint — NPU HCCL recompute
+    poisons grads). forward saves only the bf16 chunk inputs (~50MB per
+    2048-row chunk); backward recomputes head+CE+TV per chunk (transient
+    peak = ONE chunk's vocab graphs, ~2.5G). Math identical: same
+    primitives, same bf16 inputs, grads from the exact recomputed graph.
+
+    Returns (ce_mean, tv_mean_or_zero, n_correct, n_total) — the caller
+    weights the means by chunk row count and sums (masked-mean over the
+    FULL row set). Engaged ONLY when n_sel > GLM53_V10_LOSS_ROWS
+    (default 2048; the 2418-row window was the proven-fit 58.0G plateau)
+    — lighter windows take the bit-identical fast path in the trainer."""
+
+    @staticmethod
+    def forward(ctx, d_rows, tgt_rows, mref_rows, head, tv_on):
+        ctx.head = head
+        ctx.tv_on = tv_on
+        ctx.save_for_backward(d_rows, tgt_rows,
+                              mref_rows if mref_rows is not None else d_rows)
+        with torch.no_grad():
+            acc = []
+            ce, tv = _head_ce_tv_value(d_rows, tgt_rows,
+                                       mref_rows if tv_on else None,
+                                       head, tv_on, acc_out=acc)
+            corr = torch.tensor(sum(c for c, _ in acc), device=d_rows.device,
+                                dtype=torch.float32)
+            tot = torch.tensor(max(sum(n for _, n in acc), 1),
+                               device=d_rows.device, dtype=torch.float32)
+            if tv is None:
+                tv = torch.zeros((), device=d_rows.device)
+        return ce, tv, corr, tot
+
+    @staticmethod
+    def backward(ctx, g_ce, g_tv, g_corr, g_tot):
+        d_rows, tgt_rows, mref_rows = ctx.saved_tensors
+        with torch.enable_grad():
+            d = d_rows.detach().requires_grad_(True)
+            ce, tv = _head_ce_tv_value(d, tgt_rows,
+                                       mref_rows if ctx.tv_on else None,
+                                       ctx.head, ctx.tv_on, acc_out=None)
+            # g_tv is None when the TV term never entered the loss
+            # (tv_w == 0); g_corr/g_tot are metrics-only, never graded.
+            val = g_ce * ce
+            if g_tv is not None:
+                val = val + g_tv * tv
+            (g,) = torch.autograd.grad(val, d)
+        return g, None, None, None, None
+
+
+def head_ce_tv_recompute(d_rows, tgt_rows, mref_rows, head, tv_on):
+    """Thin wrapper: one heavy-window row-chunk of (head + CE [+ TV]) with
+    recompute-in-backward. Returns (ce_mean, tv_mean_or_0, corr, tot)."""
+    return _HeadCeTvRecomputeFn.apply(d_rows, tgt_rows, mref_rows, head, tv_on)
