@@ -207,9 +207,10 @@ def composite_fuse(parts, mode, tp_rank, tp_size):
 
 
 def flush_grouped(grouped, li, lp, ckpt, targets, written, tp_rank, tp_size):
-    """GLM53_V10_GROUPED=1 flush: build V10GroupedExperts w1/w2 from the
-    recorded vendor expert keys. Layout (matches the SequentialMLP fill
-    bit-for-bit after transpose):
+    """GLM53_V10_GROUPED=1 / GLM53_V10_GROUPED_MM=1 flush: build the stacked
+    expert weights from the recorded vendor expert keys. Layout — the SAME
+    [in, out] transposed storage for BOTH variants (the npu_grouped_matmul
+    op takes w [E, k, n]: y = x @ w, probed 2026-11-27):
       w1[e] = cat(shard(gate,column), shard(up,column)).T  -> [H, 2f_loc]
       w2[e] = shard(down,row).T                            -> [f_loc, H]
     The transpose moves the TP dim to the LAST axis, so slicing the vendor
@@ -266,8 +267,13 @@ def fill_model(model, vendor_dir, vc, mtp=False, verbose=True,
             targets[name] = b
 
     written, consumed, deferred, skipped = {}, set(), [], []
-    # GLM53_V10_GROUPED=1: routed experts fill into V10GroupedExperts w1/w2
-    grouped = {} if os.environ.get("GLM53_V10_GROUPED", "0") == "1" else None
+    # GLM53_V10_GROUPED=1 / GLM53_V10_GROUPED_MM=1: routed experts fill
+    # into the stacked experts module (either layout)
+    if os.environ.get("GLM53_V10_GROUPED_MM", "0") == "1" or \
+       os.environ.get("GLM53_V10_GROUPED", "0") == "1":
+        grouped = {}
+    else:
+        grouped = None
 
     # bucket checkpoint keys
     top = {}      # embed / lm_head / final norm
@@ -548,9 +554,11 @@ def _mlp_rule(tail, k, li, lp, is_moe, composites, assign, grouped=None):
         e = int(em[1])
         proj = em[2]
         if grouped is not None:
-            # GLM53_V10_GROUPED=1: routed experts live in V10GroupedExperts
-            # (w1 [E,H,2f_loc] / w2 [E,f_loc,H], transposed dense layout) —
-            # record the vendor keys; the flush builds w1/w2 in one pass.
+            # GLM53_V10_GROUPED=1 / GLM53_V10_GROUPED_MM=1: routed experts
+            # live in the stacked module (w1/w2 — pad+bmm transposed layout
+            # or the fused-MM [out,in] layout, decided by flush_grouped's
+            # param-shape probe) — record the vendor keys; the flush builds
+            # w1/w2 in one pass.
             grouped.setdefault((lp, li), {}).setdefault(e, {})[proj] = k
             return
         if proj == "gate_proj":

@@ -1,0 +1,138 @@
+From 7f1abf08c79a3f04b33badbcd5db55bf41487a21 Mon Sep 17 00:00:00 2001
+From: EDY <edy@glm-work.local>
+Date: Fri, 27 Nov 2026 17:36:55 +0800
+Subject: [PATCH 10/10] =?UTF-8?q?eval=20harness=20integration:=20our=20ser?=
+ =?UTF-8?q?ve=20(their=20Flash=20backbone=20template=20+=20deepseek=5Fmtp?=
+ =?UTF-8?q?=20K=3D5=20swap,=20our=20container/log=20names)=20+=20our=20age?=
+ =?UTF-8?q?ntbench=20runner=20(our=20result=20prefix+TS,=20our=20dirs)=20?=
+ =?UTF-8?q?=E2=80=94=20the=20model-family=20guardrail=20documented=20(w4a8?=
+ =?UTF-8?q?c8=20=3D=20big=20GLM-5.3=20256xI8=20experts,=20NOT=20our=20Flas?=
+ =?UTF-8?q?h=20288xF32=20MTP)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ deploy/bench_v105_agentbench.sh | 49 ++++++++++++++++++++++++++++++
+ deploy/serve_v105_eval.sh       | 53 +++++++++++++++++++++++++++++++++
+ 2 files changed, 102 insertions(+)
+ create mode 100644 deploy/bench_v105_agentbench.sh
+ create mode 100644 deploy/serve_v105_eval.sh
+
+diff --git a/deploy/bench_v105_agentbench.sh b/deploy/bench_v105_agentbench.sh
+new file mode 100644
+index 0000000..ab498f2
+--- /dev/null
++++ b/deploy/bench_v105_agentbench.sh
+@@ -0,0 +1,49 @@
++#!/bin/bash
++# V10.5 agentbench runner — our copy of run_vllm_agentbench.sh (user-provided
++# harness, 7 datasets) with double-safe naming:
++#   - result filenames carry OUR prefix (glm53-mtp-v105) + a timestamp
++#   - logs under /data/v104/eval_logs, never their specbench dir
++# The shared RESULT_DIR stays the specbench one only if V105_RESULT_DIR is
++# explicitly set; default = our own dir (zero chance of touching others).
++set -u
++BASE_URL="${1:-http://127.0.0.1:8001}"
++MODEL=glm-5.3
++TAG="${V105_TAG:-v105cp10}"
++DATADIR="${V105_DATADIR:-/mnt/cephfs/hw/zhujieming/specbench/agentbench_data}"
++RESULT_DIR="${V105_RESULT_DIR:-/data/v104/eval_results}"
++LOGD="${V105_EVAL_LOGD:-/data/v104/eval_logs}"
++mkdir -p "$RESULT_DIR" "$LOGD"
++TS=$(date +%Y%m%d_%H%M%S)
++START_TS=$(date +%s)
++
++for ds in gsm8k_prompt agentbench_0k_8k agentbench_8k_16k agentbench_16k_32k \
++          agentbench_32k_64k agentbench_64k_128k agentbench_128k_256k; do
++  echo "======== bench: ${ds} (tag ${TAG}) ========"
++  vllm bench serve \
++    --model "${MODEL}" \
++    --tokenizer "/mnt/cephfs/weight/GLM-5.3-Flash-w8a8-spec/" \
++    --dataset-name custom \
++    --max-concurrency 1 \
++    --base-url "${BASE_URL}" \
++    --save-result --save-detailed \
++    --result-dir "${RESULT_DIR}" \
++    --result-filename "dspark_result_glm53-mtp-${TAG}_${ds}_${TS}.json" \
++    --dataset-path "${DATADIR}/${ds}.jsonl" \
++    --trust-remote-code \
++    --num-prompts 50 \
++    --no-oversample \
++    --backend openai-chat \
++    --endpoint /v1/chat/completions \
++    --skip-chat-template \
++    --disable-shuffle \
++    --custom-output-len 256 \
++    --seed 42 \
++    > "$LOGD/bench_${TAG}_${ds}.log" 2>&1 \
++    || { echo "BENCH FAILED ${ds}"; exit 4; }
++done
++
++END_TS=$(date +%s)
++TOTAL=$((END_TS - START_TS))
++printf "All datasets done. Total: %dh %02dm %02ds (%ds)\n" \
++  $((TOTAL/3600)) $(((TOTAL%3600)/60)) $((TOTAL%60)) "${TOTAL}"
++echo "K-bar extraction: grep the serve log for spec counters + the result JSONs in $RESULT_DIR"
+diff --git a/deploy/serve_v105_eval.sh b/deploy/serve_v105_eval.sh
+new file mode 100644
+index 0000000..794d023
+--- /dev/null
++++ b/deploy/serve_v105_eval.sh
+@@ -0,0 +1,53 @@
++#!/bin/bash
++# V10.5 MTP eval serving — specbench integration (harness per user direction).
++# Template = launch_glm53_flash_dflash2_68.sh (the Flash backbone flags,
++# verified against /mnt/cephfs/weight/GLM-5.3-Flash-w8a8-spec) with the draft
++# method swapped to deepseek_mtp K=5 (user: "ours is the MTP, not other draft
++# models"). ALL names/paths are OURS (user: "don't overwrite others' results"):
++#   - our container name (glm53-mtp-eval-v105), never theirs
++#   - our logs under /data/v104/eval_logs, never their specbench dir
++#   - the model dir = our stitched output (symlink farm; the vendor sources
++#     are only ever READ)
++# usage: serve_v105_eval.sh <STITCHED_MODEL_DIR> [PORT]
++set -euo pipefail
++MODEL="${1:?usage: serve_v105_eval.sh <STITCHED_MODEL_DIR> [PORT]}"
++PORT="${2:-8001}"
++NAME="glm53-mtp-eval-v105"
++IMAGE="${IMAGE:-local/glm53-dflash2-unified:80k32k-20261111-v2}"
++LOGD="${V105_EVAL_LOGD:-/data/v104/eval_logs}"
++mkdir -p "$LOGD"
++
++docker rm -f "$NAME" >/dev/null 2>&1 || true
++
++docker run -d \
++  --name "$NAME" \
++  --network host \
++  --ipc host \
++  --shm-size 512g \
++  --security-opt label=disable \
++  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
++  -v /usr/local/dcmi:/usr/local/dcmi \
++  -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
++  -v /mnt/cephfs:/mnt/cephfs \
++  --device /dev/davinci0 --device /dev/davinci1 --device /dev/davinci2 --device /dev/davinci3 \
++  --device /dev/davinci4 --device /dev/davinci5 --device /dev/davinci6 --device /dev/davinci7 \
++  --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc \
++  "$IMAGE" \
++  /usr/local/python3.12.16/bin/python -m vllm.entrypoints.cli.main serve "$MODEL" \
++    --host 0.0.0.0 --port "$PORT" --max-model-len 512000 \
++    --data-parallel-size 1 --tensor-parallel-size 8 \
++    --enable-expert-parallel --seed 1024 --served-model-name glm-5.3 \
++    --safetensors-load-strategy prefetch \
++    --max-num-seqs 32 --max-num-batched-tokens 8192 \
++    --trust-remote-code --quantization ascend \
++    --kv-cache-dtype auto --gpu-memory-utilization 0.90 \
++    --enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm45 \
++    --speculative-config '{"num_speculative_tokens":5,"method":"deepseek_mtp","enforce_eager":true}' \
++    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32,64]}' \
++    --additional-config '{"multistream_overlap_shared_expert":true}' \
++    --api-server-count 1
++
++docker logs -f "$NAME" > "$LOGD/vllm_serve_v105.log" 2>&1 &
++echo $! > "$LOGD/vllm_serve_v105.log.pid"
++echo "Started $NAME on :$PORT (model $MODEL, log $LOGD/vllm_serve_v105.log)"
++echo "Wait for health: curl http://127.0.0.1:$PORT/health"
+-- 
+2.56.0.windows.4
+

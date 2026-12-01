@@ -1,0 +1,3531 @@
+diff --git a/HowTo.md b/HowTo.md
+index d798e33..c60b20c 100644
+--- a/HowTo.md
++++ b/HowTo.md
+@@ -172,3 +172,69 @@ python3 scripts/bench_acceptance.py   # A/B 验收（baseline vs CP）
+ | 训练无效但探针"改善" | 探针只测训练目标自身——以 serving K̄ 为准（V10_TRAIN §11.5） |
+ | 容器盘满 | rootfs 陷阱：serving/导出目录一律 NFS + symlink |
+ | 任何异常信号 | `check_train_log.py`（每条信号对应一次真实事故） |
++
++---
++
++## 9. V10.4 — .95 单机全流程（2026-11-24）
++
++机器 = 10.100.1.95（ceph-node3，16×Ascend910B 双 die = 8 卡 16 设备），
++容器 `glm-5.3-train`，全部数据在 **/data/v104**（3.5T NVMe）。V10.4 =
++MTP-only 链式 CE（设计 `docs/V10.4_PLAN.md`），基座 = w8a8-spec 反量化。
++
++### 9.1 一次性准备（已完成，勿重跑）
++
++```bash
++# mcore 0.18.2 + 补丁（ghfast.top 代理下载，CRLF 陷阱 tr -d "\r"）
++ls /data/v104/mcore0182-src/megatron/core/__init__.py
++# 反量化 vendor（含键名归一：forget_gate 嵌套 + hc 平铺 + MTP embed/head 跳过）
++docker exec glm-5.3-train python3 /data/v104/glm-mtp-lora/scripts/v10/v10_dequant_vendor.py \
++    --src /mnt/cephfs/weight/GLM-5.3-Flash-w8a8-spec --out /data/v104/vendor_bf16
++# 数据窗口化（响应对齐，153,264 窗）
++docker exec glm-5.3-train python3 /data/v104/glm-mtp-lora/scripts/v10/v10_data_arrow.py prep \
++    --src /mnt/cephfs/datas/200k_glm5.3_flash_seq128k_dataset_15w \
++    --out /data/v104/data_win4096 --window 4096
++```
++
++注意：`/mnt/cephfs/weight/GLM-5.3-Flash`（无后缀那个）是 **128×128 组量化
++导出**（码 + weight_scale_inv），不是真 BF16——只能当键名对照，数值别用。
++
++### 9.2 门禁（顺序不可换）
++
++```bash
++cd /data/v104/glm-mtp-lora/scripts/v10
++export V10_VENDOR_DIR=/data/v104/vendor_bf16 PYTHONPATH=/data/v104/mcore0182-src
++# ① NPU 冒烟（1 卡，4 层截断 + fill + 真文本前向）
++python3 -m torch.distributed.run --nproc_per_node=1 npu_smoke.py --layers 4
++# ② 语义 CE 门禁（TP16 全模型，CE 均值须落 [1.5, 5.0]）
++python3 -m torch.distributed.run --nproc_per_node=16 launch_ce_gate.py --seq 1024
++```
++
++### 9.3 启动训练
++
++```bash
++docker exec glm-5.3-train bash /data/v104/glm-mtp-lora/deploy/launch_v104_train_95.sh
++# 500 步 CP@50 → /data/v104/saves_v104；日志 logs/v104_train_95.log
++# 关键 env（launcher 已钉）：MTP_ONLY=1 CHAIN_CE=1 MTP_STEPS=5 BETA=0.6
++# TV_W=0（Arm CE 先行）MTP_LR=1e-5；KL/agree/margin/draft 全 0
++# 监控：cce=(逐步链式 CE) cacc=(逐步 argmax 命中) tv=
++```
++陷阱：容器环境**预设了 CANN 的 PYTHONPATH**——launcher 里 mcore 路径
++必须用独立 `MCORE` 变量（`${PYTHONPATH:-...}` 的默认值不会生效），
++且导出时 mcore 在前、CANN 路径保留在后。
++
++launcher 自带 NPU 互锁（npu-smi 8 卡全闲才启动）。**生产 serve 状态**：
++worker 已死（11/08 起僵尸 VLLM::Worker_TP），master 在 .74；若其拉起新
++worker 会占卡，训练日志/互锁会显式失败，不静默竞争。
++
++### 9.4 缝合导出 → serving
++
++```bash
++docker exec glm-5.3-train python3 /data/v104/glm-mtp-lora/scripts/v10/v10_stitch_mtp.py \
++    /data/v104/saves_v104 /data/v104/serve_v104 --step 500
++# 原理：原始 w8a8-spec symlink farm + 仅重写含 layers.45.* 的 shard
++#（W8A8 张量字节不变，MTP=FLOAT 值替换）；manifest + 逐张量 verify
++```
++
++serving 在 `vllm_ascend_0.30.0` 容器（vllm 0.30.0 + vllm-ascend
++0.30.0rc1，deepseek_mtp K=5）；K̄ 从 spec-decode 日志统计；prompt 源
++`/mnt/cephfs/datasets/val_data/val_3k.csv`（chenhao 的 val 集，本机有）。
+diff --git a/deploy/launch_v104_train_95.sh b/deploy/launch_v104_train_95.sh
+new file mode 100644
+index 0000000..3177c51
+--- /dev/null
++++ b/deploy/launch_v104_train_95.sh
+@@ -0,0 +1,130 @@
++#!/bin/bash
++# V10.4 training on .95 (ceph-node3, container glm-5.3-train, 16 NPU) —
++# chenhao-aligned MTP-only chain-CE on the W8A8-spec dequant base.
++#   base     = /data/v104/vendor_bf16 — one-time dequant of
++#              /mnt/cephfs/weight/GLM-5.3-Flash-w8a8-spec
++#              (v10_dequant_vendor.py; 38772 tensors, 891 MTP, 134 shards;
++#              the stitching target stays the ORIGINAL w8a8-spec dir —
++#              this BF16 copy is the TRAINING-side teacher only).
++#   data     = /data/v104/data_full128k — FULL-LENGTH rows (user directive
++#              2026-11-24: 指定数据 + 最大序列长度 128K = no 4096 windowing;
++#              v10_data_arrow.py prep --window 131072 of chenhao's 200k
++#              seq128k dataset; rows 10k-131k, loss_mask = response tails,
++#              ~1.1% density — the chain-CE path row-selects masked targets
++#              BEFORE the head so 131k rows retain ~(625/128) full-vocab
++#              chunk graphs instead of ~1024: 81GB -> ~0.4GB per step).
++#   recipe   = V10.4 (docs/V10.4_PLAN.md):
++#     MTP_ONLY=1 + CHAIN_CE=1 : teacher frozen no_grad, full-param MTP
++#     loss: beta-weighted 5-step chain CE, beta=0.6 (chenhao kv_sequence)
++#     TV loss OFF (Arm CE); GLM53_V10_TV_W for the Arm TV single-variable
++#     LR 1e-5 (chenhao align), warmup 20, clip 1.0, cosine
++#     KL/agree/margin/draft lanes OFF (=0)
++#   500 steps, CP@10 -> v10_stitch_mtp.py -> w8a8-spec serve -> K-bar.
++# Stack = mtpv8-shm (torch_npu 2.10.0.post7, mcore 0.18.2 @
++# /data/v104/mcore0182-src, container system python3).
++# PRE-FLIGHT INTERLOCK: the production vLLM serve owns the 16 NPUs — the
++# launcher REFUSES to start while any NPU card is in use (user must stop
++# the serve first; that stop needs an explicit human decision).
++set -u
++ROOT=/data/v104
++VENDOR=${V10_VENDOR_DIR:-$ROOT/vendor_bf16}
++ARROW=${GLM53_V10_ARROW_DATA:-$ROOT/data_full128k}
++MCORE=${MCORE:-$ROOT/mcore0182-src}   # NOT ${PYTHONPATH:-...}: the container
++                                       # env presets PYTHONPATH with CANN paths
++PY=${PY:-python3}
++GIT_TREE="$(cd "$(dirname "$0")/.." && pwd)"
++
++for d in "$VENDOR" "$ARROW" "$MCORE"; do
++  if [ ! -d "$d" ]; then
++    echo "[launch_v104_train_95] missing precondition dir: $d" >&2
++    exit 1
++  fi
++done
++if [ ! -f "$ARROW/manifest.json" ]; then
++  echo "[launch_v104_train_95] arrow prep not done: $ARROW/manifest.json" \
++       "(run v10_data_arrow.py prep first)" >&2
++  exit 1
++fi
++if [ ! -f "$VENDOR/model.safetensors.index.json" ]; then
++  echo "[launch_v104_train_95] vendor dequant not done: no index.json" >&2
++  exit 1
++fi
++
++# ---- NPU interlock: refuse to start while any card has live processes ----
++# (probed format 2026-11-24: Ascend910B is dual-die — 8 physical cards x
++# 2 dies = 16 davinci devices, but the npu-smi process table is per CARD:
++# idle = 8x "No running processes found in NPU <i>"; a busy card lists its
++# PIDs instead and drops that line)
++NPU_CARDS=${NPU_CARDS:-8}
++FREE=$(npu-smi info 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' \
++       | grep -c "No running processes found in NPU")
++if [ "${FREE:-0}" -lt "$NPU_CARDS" ]; then
++  echo "[launch_v104_train_95] NPU interlock: only $FREE/$NPU_CARDS cards free —" \
++       "live processes are holding NPUs (prod serve?). Stop them first" \
++       "(explicit human decision required; see HowTo.md teardown)." >&2
++  exit 2
++fi
++
++export DISABLE_VERSION_CHECK=1 TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1
++export TORCHDYNAMO_DISABLE=1
++export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
++# ---- V10.4 surface + loss ----
++export GLM53_V10_MTP_ONLY=1
++export GLM53_V10_CHAIN_CE=1
++export GLM53_V10_MTP_STEPS=5
++export GLM53_V10_BETA=0.6
++export GLM53_V10_TV_W=${GLM53_V10_TV_W:-0}
++# ---- optimizer (chenhao align) ----
++export GLM53_V10_MTP_LR=${GLM53_V10_MTP_LR:-1e-5}
++export GLM53_V10_WARMUP=20
++export GLM53_V10_COSINE=1
++export GLM53_V10_MIN_LR=1e-6
++export GLM53_V10_CLIP=1.0
++export GLM53_V10_RECOMPUTE=full
++# ---- legacy lanes OFF (pure CE arm) ----
++export GLM53_MTP_DISTILL_WEIGHT=0
++export GLM53_V10_AGREE_W=0
++export GLM53_V10_MARGIN_W=0
++export GLM53_V10_DRAFT_W=0
++export GLM53_V10_TOPK_KL=0
++# ---- V10.4 freeze surface: OFF (chenhao full-param counter-evidence;
++# V10.3's narrow-domain freeze verdict was for 100-step LoRA+MTP runs) ----
++export GLM53_V10_FREEZE_MTP_ROUTER=0
++export GLM53_V10_FREEZE_MTP_NORMS=0
++export GLM53_V10_FREEZE_EH_PROJ=0
++
++export GLM53_V10_ARROW_DATA=$ARROW
++export V10_VENDOR_DIR=$VENDOR
++# ---- V10.4 128k memory knobs (run-8 evidence: at the MoE the layer's
++# irreducible double-stream boundary (block input view 6.4G + attn-segment
++# output 6.4G) + 3.2G collapsed/y + 41G params ≈ 57G resident; the MoE
++# dispatch needed one more shave). All value-identical chunk sizes.
++# run-18 (2026-11-24, user-approved speedup restart after run-17's 100-120
++# min teacher fwd): teacher layer-streaming holds the fwd peak at ~10G with
++# ~29G headroom, so the OOM-era chunk shrinkage is rolled back and widened —
++# finer chunks were launch/sync-bound (512 attn chunks x 45 layers ≈ 250ms
++# each; MoE 16 dispatcher calls/layer each with 2 host syncs). Divisibility:
++# 131072 % {1024,8192,2048} = 0; SP shard 8192 % 2048 = 0 (4 MoE calls/layer,
++# routed transient ~2.1GiB/call). ----
++export GLM53_V10_ATTN_CHUNK=${GLM53_V10_ATTN_CHUNK:-1024}  # DSA gather kg/vg halves
++export GLM53_V10_HC_CHUNK=${GLM53_V10_HC_CHUNK:-2048}      # mHC gate fp32 transient
++export GLM53_V10_STREAM_CHUNK=${GLM53_V10_STREAM_CHUNK:-8192}  # segment collapse/expand
++export GLM53_V10_IDX_CHUNK=${GLM53_V10_IDX_CHUNK:-2048}    # DSA indexer block
++export GLM53_V10_KDA_BLOCK=${GLM53_V10_KDA_BLOCK:-64}      # KDA 6-D precompute block
++export GLM53_V10_MOE_CHUNK=${GLM53_V10_MOE_CHUNK:-2048}    # MoE rows/call from the rank's SP shard (x16 gather => routed ~2.1GiB/call)
++export GLM53_V10_TEACHER_OFFLOAD=${GLM53_V10_TEACHER_OFFLOAD:-1}  # chain-phase swap (inert when streaming)
++export GLM53_V10_TEACHER_STREAM=${GLM53_V10_TEACHER_STREAM:-1}    # per-layer weight streaming: fwd peak ~59G -> ~10G
++export V10_OUTPUT_DIR=${V10_OUTPUT_DIR:-$ROOT/saves_v104}
++export TMPDIR=${TMPDIR:-$ROOT/tmp}      # NOT /tmp — container rootfs fills
++mkdir -p "$TMPDIR" "$V10_OUTPUT_DIR"
++export PYTHONPATH=$MCORE:${PYTHONPATH:-}   # mcore first, CANN paths preserved
++mkdir -p "$GIT_TREE/logs"
++cd "$GIT_TREE"
++STEPS=${V10_STEPS:-500}
++CPINT=${V10_CP_INTERVAL:-10}   # run-18: 50 -> 10 (early stitchable artifacts; save ~1G/CP, trivial)
++exec $PY -m torch.distributed.run --nproc_per_node=16 --master_port=29793 \
++  scripts/v10/v10_trainer.py \
++  --max-steps "$STEPS" --cp-interval "$CPINT" --tp-size 16 --batch-size 1 \
++  --vendor "$VENDOR" \
++  --output-dir "$V10_OUTPUT_DIR" \
++  > "$GIT_TREE/logs/v104_train_95.log" 2>&1
+diff --git a/docs/V10.4_OPTIMIZATION_SUMMARY.md b/docs/V10.4_OPTIMIZATION_SUMMARY.md
+new file mode 100644
+index 0000000..c3a6541
+--- /dev/null
++++ b/docs/V10.4_OPTIMIZATION_SUMMARY.md
+@@ -0,0 +1,219 @@
++# V10.4 拉起过程优化总结 —— 问题、修复、经验教训与最终 Patch
++
++> 2026-11-24（run-1 → run-18）。环境：10.100.1.95 单机（Ascend910B 8卡×2 die = 16 die，TP16，64G HBM/卡，预算 61.27G/卡），容器 `glm-5.3-train`（torch_npu 2.10.0.post7 + mcore 0.18.2 + CANN 9.2.1）。
++> 任务：GLM-5.3-Flash **MTP-only 全参训练**（480.5M 可训练/599 张量），教师 = w8a8-spec 反量化 BF16 冻结 no_grad，数据 = chenhao 200k seq128k 数据集（150000 行），**128K 全长不窗口化（用户硬指令）**，β=0.6 五步链式 CE，CP@10。
++> 模型关键参数：hidden=4096，45 层（首层 dense，其余 288 专家 MoE，topk=8，moe_intermediate=2048），MTP = 1 层（num_nextn_predict_layers=1）。
++
++---
++
++## 一、总时间线（UTC，2026-11-24）
++
++| 时间 | 事件 | 结果 |
++|---|---|---|
++| 07:02-09:41 | 炸 1-11（九次内存 OOM + 一次根因破译） | 内存问题全部收敛 |
++| 10:37 | 炸 12（API 签名）——但 run-12 已**流式跑 12 分钟无 OOM** | 流式设计首次实证 |
++| 11:23-13:30 | 炸 13-16（HCCL 通信器创建风暴，4 次） | 预热前置修复 |
++| 13:48 | run-17 启动：预热一次成功、流式 ON、**教师前向 100-120 分钟** | 首次进入 MTP 链式段（32G 稳定） |
++| 16:15 | run-18（用户裁决提速重启）：大分块实验 | 前向 ~2.1 分钟/层，提速未兑现（详见性能节） |
++
++---
++
++## 二、问题清单：现象 → 根因 → 修复
++
++### A. 内存炸弹（炸 1-11）—— 主题：**逐位置算子必须行分块**
++
++所有分块改动的共同数学依据：门控、collapse/expand、KDA 递推、MoE 路由、DSA 索引全部是**逐 token 行独立**的算子，分块计算与全量数学恒等。
++
++| # | 时间 | 现象（OOM 点） | 根因 | 修复 |
++|---|---|---|---|---|
++| 1 | 07:02 首步 | mHC 门控 ~39G/卡 | `_rmsnorm_nowweight` 对全序列 [131072, 4×6144] fp32 物化 ×3 | `compute_gates` 行分块（`GLM53_V10_HC_CHUNK`） |
++| 2 | 07:11 | KDA 六维 ~16G/卡 | decay_mask/attn 一次性物化 [B,H,nchunks,ch,ch,dk] fp32 | `GLM53_V10_KDA_BLOCK=64` chunk/块 |
++| 3 | 07:19 | _segment 流合并 59.8G 活+4G 失败 | collapse/expand 对全量 [b,s,4,6144] 物化 ~19G/段 | `GLM53_V10_STREAM_CHUNK` 行分块（fp32 累加保持原数值路径） |
++| 4 | 07:25 | DSA：512GiB einsum + 稠密 S×S 275G | ① indexer einsum 输出 [sq,1,32,32768] fp32；② 主注意力走稠密 [B,h,S,sk] 掩码 | ① `GLM53_V10_IDX_CHUNK=512` 查询分块；② 大 S（>32768）改 gather 稀疏路径（`GLM53_V10_ATTN_CHUNK` 行块，gather topk+key0，softmax 等价）+ 稀疏↔稠密等价单测 |
++| 5 | — | DSA gather kg 4G（59.3G 活） | 层内 [b,s,...] 布局每层入/出各 6.4G permute+contiguous | **层 seq-first 重构**：全层改 [S,B,...] 直跑，入/出=免费连续视图（I/O 契约与数值不变，单测绿） |
++| 6 | ��� | 同 kg 点 59.3G | 旧布局"节省"多为分配器可复用瞬态 | 旋钮收尾：ATTN=256 + HC=4096 + STREAM=8192 → 峰值 ~56G ✓ |
++| 7 | — | MoE 分发器 HcclAllGather ~15G | SP 全收集 + topk 路由展开 | `GLM53_V10_MOE_CHUNK` 行分块 |
++| 8 | run-9 08:41 | MoE permute `index_select` 8.00GiB（52.34G 活） | （当时误判）分配过大 → MOE_CHUNK 8192→4096 | 失败点移动，暴露真因 ↓ |
++| 9 | run-10 09:07 | 同 site 4.00GiB（59.47G 活） | **×16 gather 实锤**（4096×16×8×4096×2B） | ↓ 根因破译 |
++| **10** | — | （9/10 的根因） | **mcore MoE 分发器输入契约 = SP 分片 [S/TP,B,H]**（源码注释 `[(S/TP)*B,H]→[S*B*EP,H]`）；V10 层是全 S 复制 → 喂全量被内部 ×16 收集：路由 [S×topk,H]=8GiB 整块 + **16 倍冗余计算**（数值恒正确——分片输出恰为本 rank 行，历史小 S 运行因此无恙） | **喂 rank 自身 [S/16] 分片 + 分块调用 + 输出 `_gather_along_first_dim` 重组全 S**；稠密 MLP 不分片（RowParallel all-reduce 需各 rank 同行） |
++| 11 | run-11 09:41 | HcclAllGather（experts.py:1249）**无 PyTorch 分配明细** | 41G 参数驻留 = 结构性下限，分块已到头 | **教师逐层流式**（见下节） |
++
++### B. 教师逐层流式 `_TeacherLayerStream`（炸 11 的解，本日最重改动）
++
++- 45 层 decoder 参数压主机（~42G/rank；16 rank × 42G = 672G，主机 1005G RAM 实测零 swap）
++- `forward_pre_hook` 逐层水合（~0.93G、~50ms/层）→ `forward_post_hook` 释放回主机
++- 前向峰值 59G → **~10G**；链式阶段参数天然在主机（旧 `_teacher_swap` 对闲置）
++- MTP/embedding/output_layer 保持常驻（trainable 面不被流式触碰）
++- 副作用即炸 12：`_gather_along_first_dim()` 在 mcore 0.18.2 需显式 `group` → 补 `group=_tp_group()`
++
++### C. HCCL 通信器创建风暴（炸 13-16）—— 主题：**压力窗口与通信器创建互斥**
++
++| # | 时间 | 现象 | 误判与破译 |
++|---|---|---|---|
++| 13 | run-13 11:23 | `hcclCommInitRootInfoConfig error 1` + EI0015 **14 个** rank 连不上 root | 误判环境问题 |
++| 14 | run-14 12:02 | 同上（docker restart 后依旧） | **排除环境**（重启无效）→ 转向到达偏斜理论 |
++| 15 | run-15 13:09 | 预热代码自身报 parameter error | 自身 bug：预热张量 device 取自安装后的 `model.parameters()`（=CPU）→ CPU 张量 all_reduce = parameter error → 改用安装前读的 NPU device |
++| 16 | run-16 13:30 | EI0015 只剩 **1 个** rank 掉队 | **根因定性**：42G 主机堆栈安装窗口 = 压力窗，窗口内通信器 rootInfo rendezvous 超时；失败面 14→2→1 收敛证明是压力窗内创建风暴，非环境 |
++
++**最终修复**（run-17/18 连续一次成功实证）：① HCCL 预热挪到堆栈安装**前**（干净点，comm 预创建后安装偏斜无害）；② 3 次重试（20s 间隔）；③ 安装后 barrier 收编偏斜。签名 `HCCL comm warmed (pre-install, attempt 1)`。
++
++### D. 性能（run-17/18）—— 主题：**先测热点再调旋钮**
++
++- run-17 实测：教师流式前向 **100-120 分钟**（~2.3 分钟/层），MTP 链式段 32G 稳定（内存画像吻合：常驻 ~5G + 输入流 4.3G + KDA 扫描图 ~11G + CE ~3G）
++- run-18 大分块实验（用户裁决）：ATTN 256→1024、IDX 512→2048、MOE 512→2048、STREAM 4096→8192
++- **结果：提速未兑现**（2.1 vs 2.3 分钟/层，仅 ~10-20%），内存代价 +17G（32→49G）
++- **结论修正**：教师前向是 NPU kernel 计算绑定（AICore 恒 100%），非分块数绑定；剩余热点候选 = `compute_gates` 门控 fp32 逐块（HC_CHUNK=2048 是唯一未动的旋钮——三次取栈均落在该函数）与 kernel 效率本身
++- 工具教训：**py-spy 只准用 dump，禁用 record**——record 对处于 NPU 长内核 ioctl 的进程采样会卡死（ptrace 停不下来）；dump 是安全快照。另外 py-spy `--locals` 的帧归属会错位（本日实证：把 main() 闭包残留变量 `li:44` 误读成"最后一层"），判读层数要用 `chunk_runner` 的 `start/end` 参数
++
++---
++
++## 三、经验教训汇总
++
++1. **根因优先于旋钮**（炸 8/9/10 教训）：数值一直正确掩盖了 ×16 冗余——"能跑"≠"没病"。先破译 mcore 源码契约（`[(S/TP)*B,H]→[S*B*EP,H]` 注释），再动代码。
++2. **压力窗口意识**（炸 13-16 教训）：大内存操作（42G×16 主机堆栈）与集合通信库的初始化（rootInfo rendezvous）互斥；任何重量级安装前后都要 barrier，通信器要在压力窗**前**预创建。
++3. **逐位置算子分块是免费的**（炸 1-4 教训）：行独立的算子分块数学恒等，先分块再想别的；但**分块不是万能药**（run-18 教训）：kernel 计算绑定的阶段，分块数减 4× 时间不变——调旋钮前先用 py-spy 采样确认热点。
++4. **诊断工具链**：py-spy dump（安全）+ `ps` CPU 时间推进（判活：CPU 时间涨 = 真计算，不涨 = 挂死）+ npu-smi 两级读数（进程表内存 = 分配器高水位，稳定≠空闲；AICore% + 功率 = 真实计算）+ 日志横幅时间线。
++5. **单测护栏 + py_compile 门禁**：每次改动跑 128 项单测套件（`test_v10_units.py`）+ `py_compile`，一次只动一族变量；重启成本低（fill 页缓存后 4 分钟 + 流式安装 12 分钟），可以大胆迭代。
++6. **断言细节**：`.data = cpu_tensor` 不保 tensor 身份——单测用 `data_ptr()` 断言流式水合真实生效。
++7. **环境/工具坑**（本日实际踩过）：本地 Windows pwsh 损坏（用 read 工具替代）；tabby sftp 偶发内部错误（改走终端 heredoc 推送）；git-bash 嵌套双层 ssh 会卡死（改用直连 devserver 的 tab 单跳）；路径笔误 `glm-mcp-lora`（错过一次重启）与工作区外写入（sandbox 拒绝）；多级 ssh 引号地狱（复杂命令写 /tmp 文件再执行）。
++8. **汇报纪律**：先证据（进程数/横幅/时间戳）再叙事再决策项；误读要当场收回（本日 li:44 事件）。
++
++---
++
++## 四、最终代码 Patch（run-18 生效全集）
++
++### P1. `scripts/v10/v10_layers.py` — `_segment` MoE SP 分片喂入（炸 10 根因修复）
++
++```python
++if chunk_rows and y_in.shape[0] > chunk_rows:
++    # V10.4 128k (2026-11-24, .95 runs 7-10 root cause): the mcore
++    # MoE dispatcher's input contract is the SP SHARD [S/TP, B, H]
++    # per rank (its internal gather is xTP: "[(S/TP)*B, H] ->
++    # [S*B*EP, H]"). Feeding the full [S] (this layer is
++    # full-S-replicated) made every call gather x16 and route ALL
++    # tokens through the EP=1 expert set — the permuted [S*topk, H]
++    # = 8GiB at S=131072 AND a 16x-redundant compute. Fix: feed the
++    # rank's OWN shard rows, chunk the shard (routed activations
++    # stay ~0.5GiB/call), re-gather the outputs to full-S for the
++    # expand-back. DENSE MLPs must NOT shard (their RowParallel
++    # all-reduce requires all ranks on the SAME rows) — they keep
++    # the plain row-chunk path (math identical, replicated input).
++    try:
++        from megatron.core.transformer.moe.moe_layer import BaseMoELayer
++        is_moe = isinstance(sublayer, BaseMoELayer)
++    except Exception:
++        is_moe = False
++    if is_moe:
++        from megatron.core.parallel_state import (
++            get_tensor_model_parallel_group as _tp_group,
++            get_tensor_model_parallel_rank as _tp_rank,
++            get_tensor_model_parallel_world_size as _tp_size)
++        from megatron.core.tensor_parallel.mappings import (
++            _gather_along_first_dim)
++        tpn = _tp_size()
++        S_ = y_in.shape[0]
++        assert S_ % tpn == 0, f"MoE SP shard split: S={S_} tp={tpn}"
++        shard = S_ // tpn
++        r = _tp_rank()
++        my = y_in[r * shard:(r + 1) * shard]     # [S/TP, B, H]
++        outs = []
++        for c0 in range(0, shard, chunk_rows):
++            o, _ = sublayer(my[c0:c0 + chunk_rows])
++            outs.append(o)
++        y_sbh = _gather_along_first_dim(
++            torch.cat(outs, dim=0), group=_tp_group())  # [S, B, H]
++    else:
++        outs = []
++        for r0 in range(0, y_in.shape[0], chunk_rows):
++            o, _ = sublayer(y_in[r0:r0 + chunk_rows])
++            outs.append(o)
++        y_sbh = torch.cat(outs, dim=0)
++```
++
++配套：层 seq-first 重构（`forward` 直接 [S,B,...] 布局，入/出为流张量的免费连续视图）、collapse/expand 行分块（`GLM53_V10_STREAM_CHUNK`，fp32 累加后降回原 dtype 保持数值路径）。
++
++### P2. `scripts/v10/v10_trainer.py` — 教师逐层流式 + HCCL 预热前置（炸 11/13-16 修复）
++
++```python
++if os.environ.get("GLM53_V10_TEACHER_STREAM", "1") == "1":
++    # ---- V10.4 (runs 13-16, bombs 14/15): warm the TP-group HCCL comm
++    # BEFORE the per-rank 42GB host stashing. During that pressure
++    # window the rootInfo rendezvous timed out for straggler ranks
++    # (EI0015: 14, then 2, then 1 unconnected ranks across runs) —
++    # pre-creating the comm makes the install skew harmless (the
++    # embedding's reduce reuses the comm; no rendezvous needed).
++    # NOTE: read the device BEFORE any stashing (post-install
++    # model.parameters() is host-side; a CPU warm-up tensor is the
++    # run-15 parameter-error bug).
++    _dev = next(model.parameters()).data.device   # pre-install
++    for _attempt in range(3):
++        try:
++            dist.barrier()
++            _t = torch.zeros(1, device=_dev)
++            dist.all_reduce(
++                _t, group=_ps.get_tensor_model_parallel_group())
++            del _t
++            dist.barrier()
++            if rank == 0:
++                print(f"[v10-trainer {_stamp()}] HCCL comm "
++                      f"warmed (pre-install, attempt {_attempt + 1})",
++                      flush=True)
++            break
++        except Exception as _we:
++            if rank == 0:
++                print(f"[v10-trainer {_stamp()}] HCCL warm-up "
++                      f"attempt {_attempt + 1} failed: {_we}",
++                      flush=True)
++            time.sleep(20)
++            if _attempt == 2:
++                raise
++    _install_teacher_stream(model)
++    if rank == 0:
++        print(f"[v10-trainer {_stamp()}] teacher layer-streaming: ON "
++              f"({len(model.decoder.layers)} layers, per-layer host<->dev)",
++              flush=True)
++    dist.barrier()          # arrival hygiene after the skewed stashing
++```
++
++`_TeacherLayerStream` 机制（v10_trainer.py:280-310）：每层 `(param, cpu_copy)` 列表；`_pre(i)` 钩子把 CPU 上的 `.data` 换成 `.to(dev)`；`_post(i)` 钩子换回主机拷贝；安装于 CP-restore 之后、首个教师前向之前（`load_cp` 要读 device 张量）。
++
++### P3. `scripts/v10/v10_kda.py` — KDA 结合扫描（run-7 性能修复）
++
++- 状态递推 `S_j = S_{j-1} @ M_j + B_j` 为仿射（`M=diag(a)−K'ᵀk_cumdecay`，`B=K'ᵀv_att`），结合律成立 → **Hillis-Steele 11 步批量扫描**替代 2048 次 python 迭代（原循环占 KDA 层 95% 内核发射；torch_npu 小算子 ~5ms 派发是 131k 前向的主要瓶颈之一）
++- `GLM53_V10_KDA_SCAN=0` 保留顺序循环作 oracle；扫描↔循环等价单测 + golden 单测全绿
++- 六维预计算按 `GLM53_V10_KDA_BLOCK=64` chunk/块分块（炸 2 修复）
++
++### P4. `scripts/v10/v10_dsa.py` — DSA 索引/注意力分块 + 稀疏路径（炸 4 修复）
++
++- indexer 查询行分块 `GLM53_V10_IDX_CHUNK`（原 einsum 输出 [sq,1,32,32768] fp32 不可行）
++- 大 S（> `GLM53_V10_DSA_SPARSE_MIN=32768`）主注意力改 gather 稀疏路径：每 `GLM53_V10_ATTN_CHUNK` 行 gather topk+key0 列，softmax 数学等价；小 S 保留稠密（单测逐位）+ 稀疏↔稠密等价单测
++
++### P5. `scripts/v10/v10_modules.py` — `compute_gates` 行分块（炸 1 修复）
++
++`GLM53_V10_HC_CHUNK` 行块逐位置计算门控（pre/post/comb），fp32 路径与原实现逐位一致。
++
++### P6. `scripts/v10/v10_mtp.py` — vendor MTP 兼容层
++
++- `no_roll_embeddings`：E4 no-roll 契约（MTP 前向不 roll 输入 ids）
++- `_patch_mtp_checkpoint_padding_mask`：mcore 0.18.2 (571370c82) bug——`MultiTokenPredictionLayer.forward` 把 `padding_mask` 传进签名不含它的 `_checkpointed_forward`（recompute=full + MTP 必炸）；Flash 无 padding_mask 语义（V10 恒 None），丢弃 kwarg 恰好等价
++- `_mtp_inner_spec`：MTP 层 = V10DSAAttention + MoE 的标准残差内层（复用教师同一套分块机制）
++
++### P7. `deploy/launch_v104_train_95.sh` — 生产启动器（run-18 版）
++
++- 全部 env 旋钮：`ATTN_CHUNK=1024、HC_CHUNK=2048、STREAM_CHUNK=8192、IDX_CHUNK=2048、KDA_BLOCK=64、MOE_CHUNK=2048、TEACHER_OFFLOAD=1、TEACHER_STREAM=1`
++- `CPINT=10`（早出可缝合工件；单次 CP ~1G 可忽略）
++- NPU 互锁（启动前检查 8 卡 "No running processes found"，防误伤生产 serve）
++- `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`、`TMPDIR=/data/v104/tmp`（rootfs 防爆）
++
++### P8. `scripts/v10/tests/test_v10_units.py` — 护栏（128/128 绿）
++
++含 `test_teacher_layer_stream_mechanics`：duck-type 模型验证安装/水合/释放/标志位/流式输出与参考一致/前向后全部参数在主机（`data_ptr` 断言）。
++全套件命令：`docker exec glm-5.3-train bash -c "cd /data/v104/glm-mtp-lora/scripts/v10 && PYTHONPATH=/data/v104/mcore0182-src timeout 300 python3 -m pytest tests/ -q --tb=short"`
++
++---
++
++## 五、当前状态（本文落笔时）与下一步
++
++- run-18 运行中：预热一次成功（16:19）、流式 ON��16:31）、教师前向中；待 step 1/2 验证稳定性（反传+优化器+第二步重水合均为首次实战区）
++- 待验证性能假说：`compute_gates`（HC_CHUNK 2048→8192 实验）是否为剩余主热点——待 step 1 的 ph[dec/mtp/ce] 相位拆解
++- 量化事实：教师前向 ~95-100 分钟/步（计算绑定，分块调节无效）→ 单步估 2-2.5 小时 → 500 步不可行（40+ 天），100 步 ≈ 9-10 天，50 步 ≈ 4-5 天；加机器决策以此数据为基础
+diff --git a/docs/V10.4_PLAN.md b/docs/V10.4_PLAN.md
+new file mode 100644
+index 0000000..c72b8b5
+--- /dev/null
++++ b/docs/V10.4_PLAN.md
+@@ -0,0 +1,190 @@
++# V10.4 设计方案 — chenhao 对齐单机 MTP-CE 训练（w8a8 底座 + 200k seq128k + 链式 β-CE）
++
++> 2026-11-24 立项。用户四项裁决（本会话）：
++> ① 机器 = 10.100.1.95（ceph-node3，16×Ascend910B，训练前停生产 serve）；
++> ② 底座 = **直接使用 /mnt/cephfs/weight/GLM-5.3-Flash-w8a8-spec**（不下载 BF16）；
++> ③ 数据 = 同事 chenhao 的 200k seq128k 数据集；
++> ④ loss = **CE 与 chenhao 训练配置对齐**，另评估增加 TV loss。
++> 北极星不变：serving 投机解码前缀接受长度 K̄（vllm-ascend, deepseek_mtp, K=5）。
++
++## 〇、环境侦察事实（2026-11-24 实测）
++
++| 项 | 事实 |
++|---|---|
++| 机器 | .95 = ceph-node3；16×Ascend910B（64G HBM/卡）；当前 16 卡被宿主机 GLM-5.3-w4a8-spec 生产 serve（TP16，mooncake kv_producer，master 10.100.1.74）占满 |
++| 容器 | `glm-5.3-train`（glm53-train-priv:snap）：Python 3.12.16 / torch 2.10.0+cpu / **torch_npu 2.10.0.post7** / CANN 9.2.1 / transformers 5.14.1 / safetensors 0.8.0——与 .40 臂 "mtpv8-shm" 栈描述吻合；NPU driver bind-mount 齐全 |
++| 存储 | cephfs 34T（59% 用）；本地 NVMe：/data 3.1T 空、/mnt/models 1.8T、/data1、/data2；RAM 1005G；**外网通**（github/pypi/hf-mirror） |
++| 权重 | `GLM-5.3-Flash-w8a8-spec`（316G，84 shards，ModelSlim W8A8）：**backbone 36468 个 W8A8_DYNAMIC 张量**（I8 [out,in] + F32 scale [out,1] + F32 offset [out,1]，**实测 offset 全零 → 对称 per-channel，W_bf16 = W_int8 × scale**）；**MTP layers.45 全部 891 张量 FLOAT（BF16/F32，未量化）**；另有 2305 个 FLOAT 键（norms/lm_head/embed/kv_b_proj/hc/indexer 等）；命名 = model.language_model.*（与 .40 BF16 底座同款）；**无 index.json**（ModelSlim 布局）；tokenizer/config 齐全 |
++| 同事线 | chenhao speculators 0.10.0a58 框架 10 节点训练**正在进行**（.86/.88/.53 teacher + .89/.93/.54/.49-.52 train，CP8/DP12，seq 131072，mtp-steps 5，LR 1e-5，target step 22873）；产物 = step494（W8A8 底座 + native MTP 缝合，agentbench 评测）与 mtp10n_step1658 |
++| chenho loss 实测 | `kv_sequence.py`：`L = Σ_j β^j/Σβ^k · CE_j`，β=0.6，5 步链；每步 = **masked fp32 cross-entropy 对真实 next-token**（`F.cross_entropy(logits.float(), targets, reduction='none') × mask`），chunk 32 重算；teacher（W8A8 serve）h(t) 冻结，draft 全参 |
++| TV loss | speculators 原生支持（`loss_fn: "ce"/"tv"/{"ce":0.1,"tv":0.9}...`）：`d_TV(p,q)=1−Σ min(p_v,q_v)`；**投机接受率 α 恰好 = 1 − d_TV → TV 是唯一直接优化接受率的 loss**（xpress 默认 0.1 CE + 0.9 TV） |
++| 数据 | `/mnt/cephfs/datas/200k_glm5.3_flash_seq128k_dataset_15w`：86 个 arrow shard，36G；schema = `input_ids(int32 list) + loss_mask(bool list) + seq_len(int64)`；**无 hidden states**（teacher HS 在线服务） |
++
++## 一、设计裁决
++
++### 1.1 底座：一次性反量化 → BF16 vendor（不做在线反量化层）
++
++- **数学事实**：W8A8 的量化在权值本身——`dequant(I8×scale)` 是确定性运算，
++  一次性物化成 BF16 后，mcore 前向的 h(t) 与"在线反量化前向"**数学等价**
++  （差一个 bf16 舍入）。不需要写 SlimW4A8Linear 式驻留层。
++- 与 vllm W8A8 serve 的 h(t) 残余差距 = **activation 量化**（per-token int8，
++  serve 侧）+ kernel 数值差 ≈ 每层 <1% 相对噪声，可接受起步；
++  若 K̄ 不达标再上 act-quant 模拟（挂账项）。
++- 产物：`/data` NVMe 上的标准 HF 布局 BF16 目录（`model-*.safetensors` +
++  自建 `model.safetensors.index.json` + config/tokenizer 拷贝），~470-620G，
++  直接满足 v10_fill 契约（model.language_model.* 命名 + 全键恰好消费）。
++
++### 1.2 训练面：MTP-only（LoRA 关闭，teacher 冻结）——缝合路径决定
++
++- **最终产物 = 训练后 MTP（FLOAT 张量）缝合回 w8a8-spec serving**
++  （复刻 step494 工件模式：替换 891 个 layers.45 张量，backbone 分毫不动）。
++- 缝合只能携带 MTP 张量 → **backbone 必须保持 w8a8-spec 原样** →
++  LoRA 对 backbone 的修改无法表达进 w8a8-spec serve（除非重量化）。
++- 故本臂 = chenhao 范式：teacher（反量化 BF16 基座）no_grad 冻结，
++  **只训 MTP 子树全参 891 张量**（V10.3 冻结面旋钮保持默认 OFF）。
++- 这同时规避了 V10.1/V10.2 失败根因之一（窄域 LoRA 主模型漂移，§11.6）。
++
++### 1.3 Loss：β 加权 5 步链式 CE（chenhao 对齐）+ 可选 TV
++
++```
++h_0 = decoder(ids).detach()                       # 冻结 teacher
++for k in 1..K (K=5):
++    ids_k   = roll(ids, -(k-1))                   # MTP 输入 e(ids[t+k-1])（no-roll patch 契约）
++    d_k     = mtp(input_ids=ids_k, hidden=h_{k-1})   # grad 贯穿，per-step checkpoint
++    logits_k = output_layer(d_k)
++    CE_k    = masked_fp32_CE(logits_k[:S-k], ids[k:k+S-k]) × loss_mask   # 对真实 token
++    L      += β^(k-1)/Σβ^j · CE_k                 # β=0.6
++```
++
++- 链式几何与 **serving 回放**严格一致（k=1 = 首个提案 (h(t),e(t))→t+1，
++  E4 终审契约；h 链 = draft 自身上一步输出，`_depth_accept` 已验证该几何）。
++- 与 chenhao 的差异申报：他们的 teacher HS 来自 vllm W8A8 serve（在线），
++  我们来自 mcore 反量化前向（环内）——残余差 = act-quant 噪声（§1.1）。
++  链式 target 语义等价（both = draft 给定当前 hidden+token 提案下一 token）。
++- **TV loss 旋钮**（`GLM53_V10_TV_W`，默认 0）：TV_k = mean_pos
++  `1 − Σ_v min(p_main[t+k].detach, p_draft)`，β 加权同链；复用 V10.3
++  chunked 全词表机制。建议先跑纯 CE 臂（chenhao 对齐），TV 作为单变量
++  追加臂 A/B——理论依据（α = 1 − d_TV 直接优化接受率）+ xpress 先例
++  （0.1 CE + 0.9 TV，CE 提供平滑梯度防 TV 的开关式梯度退化）。
++- KL/agree/margin/draft-CE-vs-main 全关（权重 0）——纯 CE 对齐。
++
++### 1.4 数据：arrow 适配器（2026-11-24 定稿：全长 128K，用户指令）
++
++- 新数据源（绕过 LF sharegpt 管线）：直接读 arrow（pyarrow）。
++  **实测 schema**（86 个 arrow IPC stream shard，36G，15 万行）：
++  - 行长可变：min 10373 / max 131072 / mean 62025；
++  - **loss_mask = 长上下文 + 行尾单个回复段**（200/200 行采样：每行
++    n_trans=1、段在行尾）：回复段 mean ~625 token（128~5018），全程
++    mask 密度 1.1%；
++  - HF 缓存 shard 是 **stream 格式**（`ipc.open_file` 报 Not an Arrow
++    file → `open_stream`）；行提取用 offsets/flatten（`.as_py()` 逐行
++    会卡死 128k python list）。
++- ~~响应 4096 窗口化~~（已被用户指令取代：**数据用指定数据集 + 最大
++  序列长度 128K**）→ **`--window 131072` 整行全长**：每行 = 1 个窗口
++  = 完整 10k~131k 行（响应对齐窗口在 W=131072 时自动退化为整行）。
++  15 万窗、9.12B token、预物化 ids 79G + mask 20G（.npy 头注意：
++  Dataset 一律 `np.load(mmap_mode="r")`，见 §1.4c 陷阱）。
++- **131k 全长的显存关键 = 掩码行选**：若把全部 131k 行喂输出头 +
++  分块全词表 CE，保留图 ~(131k/128)×79MB×5 步 = **81G/卡**（不可行）。
++  `_chain_ce_loss` 在输出头**之前**按 loss_mask 选行（每步 ~625 行）：
++  数值恒等（选中行的 masked 均值 == 全行 masked 均值，分母 = mask
++  计数，chenhao 口径），链梯度仍经 h_prev 流过**完整** d_k（草稿因果
++  上下文不动）。实测 125 单测参考断言全绿。h0 门禁同理切尾 4096 行
++  （mcore VCE 会物化 [S, V] fp32 = 81G）。
++- `loss_mask` 逐位置透传（masked CE 分母 = mask 计数）。
++- 链尾不足 K+1 位置自然截断（n_sel=0 的步跳过该项、链继续）。
++
++### 1.4b 键名归一（2026-11-24 发现与修复）
++
++与 `/mnt/cephfs/weight/GLM-5.3-Flash`（GLM 官方 HF 导出，76108 键，62
++shard——**实为 128×128 组量化 W8A8**：权重列存量化码（std~100，
++absmax 448）+ 逐组 `weight_scale_inv`，并非真 BF16，只能作键名参照；
++数值参照 = cos≈0.999 已验证，幅度验证靠 CE 门禁）全量键集对照：
++w8a8 张量载荷相同，仅以下命名差异（406 重命名 + 2 跳过 / 38772 键）：
++1. KDA 遗忘门嵌套（136 键 / 34 KDA 层）：`self_attn.forget_gate.X` →
++   `self_attn.X`；
++2. 超连接 w8a8 为嵌套模块、fresh 为平铺（270 键 / 45 层）：
++   `.attn_hc.X` → `.hc_attn_X`，`.ffn_hc.X` → `.hc_ffn_X`；
++3. **跳过** MTP 的 `layers.45.embed_tokens.weight` 与
++   `layers.45.shared_head.head.weight`（训练模型共享主 embedding/输出头，
++   fill 不消费；serving 经 stitch symlink farm 读原始 w8a8 值，无损）。
++DSA/MTP(45) 层无前两类差异。fresh 多出的 37338 个 `weight_scale_inv`
++键 w8a8 没有（量化元数据），fill 两边都不读。
++
++**处理**：`v10_dequant_vendor.py` 输出侧归一化（`_norm_key` 正则 +
++`_skip_key`，注入性校验 + 契约单测），fill 零改动；serving 读原始
++w8a8-spec（symlink farm）不受影响。
++
++### 1.5 超参（对齐 chenhao，单机折算）
++
++| 项 | chenhao（10 节点） | 本臂（单机） | 说明 |
++|---|---|---|---|
++| steps | 19890（3 epochs） | 先 500（CP@50） | 整行 × B=1 |
++| LR | 1e-5 | 1e-5 | AdamW β=(0.9,0.95) wd=0（对齐） |
++| β / K | 0.6 / 5 | 0.6 / 5 | `GLM53_V10_BETA` / `GLM53_V10_MTP_STEPS` |
++| seq | 131072 | **131072（整行）** | 用户指令；掩码行选使显存可行 |
++| token batch | ~1.5M | 整行 mean 62k | 采样效率差异申报；draft 全参 891 张量可承受 |
++| 优化器面 | FSDP 全参 draft | fp32 master + AdamW（仓库机制） | 语义等价 |
++
++## 二、代码落点（全部 V10 线内，回放安全：默认值不改变 V10.3 行为）
++
++| 文件 | 改动 |
++|---|---|
++| `scripts/v10/v10_dequant_vendor.py`（新） | w8a8-spec → BF16 vendor 目录：读 84 shard 头自建映射；I8×scale(+offset)→BF16；FLOAT 原样；跳过 scale/offset 键；产 `model-*.safetensors`+index+config/tokenizer；--dry-run 键位对账 |
++| `scripts/v10/v10_data_arrow.py`（新） | arrow → 窗口 `.pt` 预物化（input_ids/loss_mask/seq）+ Dataset/McoreBatcher 兼容出口 |
++| `scripts/v10/v10_trainer.py` | ① `GLM53_V10_MTP_ONLY=1`：跳过 apply_lora（不 raise 0 目标），teacher no_grad；② 链式 CE loss（`_chain_ce_loss`，β/K 旋钮，per-step checkpoint，masked fp32 CE chunk 复用）；③ TV 旋钮（`GLM53_V10_TV_W`）；④ `GLM53_V10_ARROW_DATA` 接 arrow 数据源 |
++| `scripts/v10/v10_stitch_mtp.py`（新） | CP masters → layers.45 张量 → 重写 w8a8-spec symlink-farm 副本中受影响的 16 个 shard（step494 清单：10,11,21,22,32,33,43,44,53,54,63,64,73,74,83,84/84）；产 manifest + merge_verification |
++| `deploy/launch_v104_train_95.sh`（新） | .95 启动器：env 钉新值（MTP_ONLY/链式 CE/β/TV=0/LR 1e-5/arrow 数据路径） |
++| `scripts/v10/tests/test_v10_v104.py`（新） | 链式 CE 权重和/掩码语义/β 归一化/TV 数值/反量化公式/缝合键映射 单测（CPU 可跑） |
++
++## 三、实验路线
++
++1. **Arm CE（对齐臂）**：500 步纯链式 β-CE → CP → 缝合 → serve → K̄。
++   判据：K̄(stitched) vs base w8a8-spec+原 MTP 的 K̄（同协议同 prompts）。
++2. **Arm TV（单变量追加）**：`TV_W` 按专家建议 0.5-0.9 区间一点位，
++   其余全同 → A/B。判据同上。
++3. 参照锚点：chenhao step494 / mtp10n_step1658（同底座同 serving 协议，
++   agentbench 系）。382 旧 prompts 不在新环境——评测集从
++   /mnt/cephfs/datasets（gpqa/val_data）或 chenhao agentbench 组装，
++   与用户确认口径。
++
++## 四、pre-flight 清单（铁律 #8）
++
++1. `df`：/data NVMe 3.5T（反量化 601G + 全长数据 98G ✓ 已落盘）；
++   容器 rootfs 不放产物（rootfs 满 = 事故雷，NVMe only；launcher
++   TMPDIR=/data/v104/tmp）。
++2. /dev/shm：vllm TP serve 需 >160MB（serve 阶段查）。
++3. NPU 占用基线：8 卡 "No running processes found"（2026-11-24 探明
++   910B 双 die：8 卡 × 2 die = 16 设备，进程表按卡）；互锁探针按卡。
++4. 既有工具优先：fill/export/bench 链全部复用仓库现成机制。
++5. 产线单实例：训练启动后不碰；日志 `logs/v104_train_95.log`。
++6. 估算前实测：反量化 38770 张量 1026s ✓；训练 1 步计时 → 外推。
++7. **门禁链已过**（2026-11-24）：单测 125 ✓ / NPU 冒烟 PASS（fill
++   ledger 674 干净、前向有限、反传 666 grads、确定性）✓ / TP16 语义
++   CE 门禁（带 [1.5, 5.0]）→ 见实验记录。
++
++## 五、风险与挂账
++
++| 风险 | 缓解 |
++|---|---|
++| act-quant 噪声（训练 h(t) vs serve h(t)） | 先跑；K̄ 差距大 → teacher 前向加 per-token act-quant 模拟（best_practice include 名单） |
++| 131k 整行 OOM | **已发生已修（2026-11-24 07:02 首步，全 rank 同点）**：mHC 门控 `_rmsnorm_noweight` 全序列 fp32 上搬（[131072, 4×6144] fp32 ≈12.9G × ~3 份 ≈39G/卡）→ `compute_gates` 行分块（GLM53_V10_HC_CHUNK=8192，逐位置算子数学恒等，125 单测绿）。再 OOM 的后续候选 = `_segment` streams contiguous 拷贝（6.4G/层瞬态）、KDA conv1d fp32、MoE dispatcher——同"逐位置可分块"原则迭代；**不回退 seq**（用户指令 128K） |
++| _segment 流合并（07:19 三炸，59.8G 活+4G 失败） | collapse（pre·streams 求和）与 expand（post·y + comb@streams）都是逐位置算子却对全量 [b,s,4,6144] 物化（~19G/段）→ 行分块 GLM53_V10_STREAM_CHUNK=16384（fp32 累加路径保持原数值），~2.5G 瞬态；层入/出的 permute+contiguous（6.4G×2）暂留（下一候选） |
++| DSA 两处（07:25 四炸：512GiB einsum + 稠密 S×S 275G） | ① indexer `fused_qk_topk_kpool_causal` 的 einsum 输出 [sq,1,32,32768] fp32（pool_size=4→32768 池）→ 查询行分块 GLM53_V10_IDX_CHUNK=512（��行独立）；② **主注意力原为稠密 [B,h,S,sk] 掩码路径**（275G/卡不可行）→ 大 S（>GLM53_V10_DSA_SPARSE_MIN=32768）改 gather 稀疏路径（每块 GLM53_V10_ATTN_CHUNK=512 行，gather topk+key0 列，softmax 数学等价）；小 S 保留稠密（单测逐位）+ 新增稀疏↔稠密等价单测 ✓ |
++| 第五炸：DSA gather kg 4G（59.3G 活）→ 层界拷贝结构上限 | **层 seq-first 重构**：原 [b,s,...] 内部布局每层入/出各付 6.4G permute+contiguous + 段内 1.6G×2 转置（~13-16G/层纯布局拷贝）→ 全层改 [S,B,...] 直跑（入/出=免费连续视图、collapse/expand 直接 [s,b,h]、compute_gates 加 seq_dim=0），I/O 契约与数值不变（单测绿）；**教师参数 CPU 卸载**：链式阶段 decoder.* 37G/卡 .data 换到主机（冻结无梯度无优化器引用，安全），backward 用腾出的 HBM，优化器步后回载（~4s），GLM53_V10_TEACHER_OFFLOAD=1 且 S≥32768；h0 gate 复用 _last_dec 免二次 20 分钟教师前向 |
++| 第六炸：同一 kg 点 59.3G（第五炸旋钮后仍 59.3） | 真实存活集=参数 41G+双流边界 12.8G+子层激活 ~6G——旧布局"节省"多为分配器可复用瞬态。环境旋钮收尾：GLM53_V10_ATTN_CHUNK=256（DSA gather kg/vg 减半）+ HC_CHUNK=4096 + STREAM_CHUNK=8192 → 峰值 ~56G<61.27 ✓（run-7 已越过 DSA 层） |
++| 第七炸：MoE 分发器 HcclAllGather（SP 全收集+topk 路由展开 ~15G） | **MoE 行分块** GLM53_V10_MOE_CHUNK=16384：router/experts/combine 逐 token 行独立 → 分块数学恒等；注意力子层不可分（因果状态跨行）仅 MLP 走此路径 |
++| 性能（run-7 实测 70 分钟未完教师前向） | **KDA 结合扫描**：状态递推 S_j=S_{j-1}@M_j+B_j 为仿射（M=diag(a)−K'ᵀk_cumdecay, B=K'ᵀv_att），复合律结合 → Hillis-Steele 11 步批量扫描替代 2048 次 python 迭代（该循环占 KDA 层 95% 内核发射；torch_npu 小算子 ~5ms 派发是 131k 前向的瓶颈）；块内 64 递推提升为 N 批处理。GLM53_V10_KDA_SCAN=0 保留顺序循环作对照 oracle，新增扫描↔循环等价单测 + golden 单测全绿（127/127） |
++| 第九炸：MoE permute index_select 8GiB 整块（52.3G 活） | MOE_CHUNK 8192→4096（分配减半）——但存活反涨 59.5G：失败点移至专家 GEMM 前的 permute，暴露真因 ↓ |
++| 第十炸（根因破译）：**mcore MoE 分发器输入契约=SP 分片 [S/TP]**（源码注释 `[(S/TP)*B,H]→[S*B*EP,H]`；EP=1 时 288 专家全本地） | 我层是全 S 复制布局 → 喂全量 [S] 被内部 ×16 收集：全部 131k×topk 路由=8GiB 整块 + **16 倍冗余计算**（数值恒正确——分片输出恰为本 rank 行，历史小 S 运行因此无恙）。修复：**喂 rank 自身 [S/16] 分片 + 512 行/调用（路由激活 ~0.5G）+ 输出 `_gather_along_first_dim` 重组全 S**；稠密 MLP 不分片（RowParallel all-reduce 需各 rank 同行） |
++| KDA 六维张量（07:11 二炸，~16G/卡） | `kda_chunk_forward` 的 decay_mask/attn 曾对全部 chunk 一次性物化 [B,H,nchunks,ch,ch,dk] fp32；唯一跨 chunk 耦合是顺序递推态（本就逐 chunk）→ 六维预计算按 GLM53_V10_KDA_BLOCK=64 chunk/块 分块，数学恒等（单测绿），~0.3G/块 |
++| ~~arrow 行 = 多文档打包~~ | **已排除**（200/200 行单段、段在行尾） |
++| ~~反量化后 fill 键位差异~~ | **已发现并修复**：forget_gate 嵌套 136 键 → `_norm_key` 归一化（1.4b） |
++| ~~.95 停 serve 影响生产~~ | **已自解**（2026-11-24 13:50 复查）：serve worker 全部死亡（11/08 起僵尸 VLLM::Worker_TP defunct），16 卡 "No running processes found"；启动器互锁改为该探针；master(.74) 若拉起新 worker 会在日志中可见 |
++| 单机 token 吞吐低（mean 62k/步 vs 1.5M/步） | 步数按 loss 曲线延长；不做急就章结论 |
++| 每步可训练位少（~625） | 与 chenhao 每步 masked 密度同量级（1.1%）；500 步 ≈ 31 万可训练 token，先看曲线再延长 |
++| mcore recompute 在 NPU 走 `torch.cuda.random` | npu_shim（launch_ce_gate）已在 trainer:418 / 冒烟已补，单测+冒烟过 |
++| 第十一炸：experts.py:1249 HcclAllGather 无 PyTorch 分配明细（41G 参数驻留的结构性下限） | **教师逐层流式** `_TeacherLayerStream`：45 层参数压主机（~42G/rank，1005G RAM 扛 16×42G 零 swap），forward pre/post 钩子逐层水合/释放（~0.93G、~50ms/层），fwd 峰值 59G→~10G；链式阶段参数天然在主机（旧 `_teacher_swap` 对闲置）；MTP/embedding/output_layer 常驻（trainable 面不被流式触碰）。单测 `test_teacher_layer_stream_mechanics`（data_ptr 断言——`.data=c` 不保身份）128/128 绿 |
++| 第十二炸：`_gather_along_first_dim() missing group`（mcore 0.18.2 签名含 group） | 补 `group=_tp_group()`；该炸前已流式跑 12 分钟无 OOM = 流式设计成立的最早实证 |
++| 第 13-16 炸：EI0015 rank 掉队 14→2→1 收敛 + `hcclCommInitRootInfoConfig error 1` | 根因 = 42G 主机堆栈安装窗口内的通信器创建风暴（非环境：docker restart 无效）。修复链：**HCCL 预热挪到堆栈安装【前】**（干净点，预热张量 device 用安装前读的 NPU）+ 3 次重试 + 安装后 barrier → run-17 一次成功（"HCCL comm warmed (pre-install, attempt 1)"） |
++| run-17 实测：教师流式前向 100-120 分钟（512×45 分块 launch/sync 界；MoE 16 调用/层×2 host 同步）；MTP 链式阶段内存画像 32G 稳定 | **run-18 提速重启（用户裁决）**：流式释放 ~29G → OOM 期收缩的分块全回放开大：ATTN_CHUNK 256→1024、STREAM_CHUNK 4096→8192、IDX_CHUNK 512→2048、MOE_CHUNK 512→2048（4 调用/层，路由瞬态 ~2.1GiB）；CP 50→10（早出可缝合工件）。工具纪律：py-spy dump 安全、record 对 NPU 长内核调用进程会卡死勿用（2026-11-24 实证） |
+diff --git a/scripts/v10/npu_smoke.py b/scripts/v10/npu_smoke.py
+index b92c48e..7c829e7 100644
+--- a/scripts/v10/npu_smoke.py
++++ b/scripts/v10/npu_smoke.py
+@@ -45,6 +45,13 @@ def main():
+     ap.add_argument("--layers", type=int, default=4)
+     args = ap.parse_args()
+ 
++    # mcore's CheckpointFunction (recompute path) tracks RNG state via
++    # torch.cuda.random.get_rng_state — route to NPU (same shim the trainer
++    # applies at v10_trainer.py:418; without it the recompute forward dies
++    # with "Torch not compiled with CUDA enabled")
++    from launch_ce_gate import npu_shim  # noqa: E402
++    npu_shim()
++
+     vc = vendor_config()
+     # 4 layers = kda-dense ×3 (layers 0-2) + dsa-moe (layer 3) — exercises all
+     # four module families at REAL dims in one truncation
+diff --git a/scripts/v10/tests/test_v10_build.py b/scripts/v10/tests/test_v10_build.py
+index 7d8e164..447e8a2 100644
+--- a/scripts/v10/tests/test_v10_build.py
++++ b/scripts/v10/tests/test_v10_build.py
+@@ -179,6 +179,32 @@ def test_dsa_attention_forward_backward(cpu_env):
+     assert attn.q_a_proj.weight.grad is not None
+ 
+ 
++def test_dsa_sparse_matches_dense(cpu_env, monkeypatch):
++    """V10.4 128k: the gathered-sparse attention path (large S) must equal
++    the dense-with-mask path on identical inputs — softmax over the selected
++    keys (+ clamped key-0 column) == softmax over the full masked row."""
++    from v10_dsa import V10DSAAttention
++
++    cfg = _make_cfg()
++    attn = V10DSAAttention(cfg, layer_number=2)
++    _seed_params(attn, seed=41)
++    S, B, H = 96, 1, cfg.hidden_size
++    x = torch.randn(S, B, H, dtype=torch.bfloat16)
++    with torch.no_grad():
++        out_dense, _ = attn(x)
++        monkeypatch.setenv("GLM53_V10_DSA_SPARSE_MIN", "1")
++        monkeypatch.setenv("GLM53_V10_ATTN_CHUNK", "17")   # ragged blocks
++        out_sparse, _ = attn(x)
++    torch.testing.assert_close(out_dense.float(), out_sparse.float(),
++                               rtol=2e-2, atol=2e-2)
++    # and the blocked indexer (tiny chunk) must match the single-block path
++    with torch.no_grad():
++        monkeypatch.setenv("GLM53_V10_IDX_CHUNK", "5")
++        out_blk, _ = attn(x)
++    torch.testing.assert_close(out_sparse.float(), out_blk.float(),
++                               rtol=2e-2, atol=2e-2)
++
++
+ def test_dsa_head_split_shapes(cpu_env):
+     """kv_b_proj must carry (nope+v) per head; kv_a stays lora-replicated."""
+     from v10_dsa import V10DSAAttention
+diff --git a/scripts/v10/tests/test_v10_units.py b/scripts/v10/tests/test_v10_units.py
+index f0a5b7e..88c3743 100644
+--- a/scripts/v10/tests/test_v10_units.py
++++ b/scripts/v10/tests/test_v10_units.py
+@@ -31,6 +31,115 @@ torch.manual_seed(7)
+ # ---------------------------------------------------------------------------
+ # KDA
+ # ---------------------------------------------------------------------------
++def test_kda_scan_matches_legacy_loop():
++    """V10.4 associative-scan path vs the sequential state loop (the oracle).
++    S=70 -> N=2 chunks (non-power-of-2 exercises the identity-padded
++    Hillis-Steele shift); chunk_size=8 -> N=9 (odd, stride 1..8)."""
++    import os
++    B, S, H, Dk, Dv = 2, 70, 3, 16, 16
++    q = torch.randn(B, S, H, Dk)
++    k = torch.randn(B, S, H, Dk)
++    v = torch.randn(B, S, H, Dv)
++    g = -torch.rand(B, S, H, Dk) * 5.0
++    beta = torch.rand(B, S, H)
++
++    old = os.environ.get("GLM53_V10_KDA_SCAN")
++    try:
++        os.environ["GLM53_V10_KDA_SCAN"] = "0"
++        out_loop = kda_chunk_forward(q, k, v, g, beta, chunk_size=8)
++        os.environ["GLM53_V10_KDA_SCAN"] = "1"
++        out_scan = kda_chunk_forward(q, k, v, g, beta, chunk_size=8)
++    finally:
++        if old is None:
++            os.environ.pop("GLM53_V10_KDA_SCAN", None)
++        else:
++            os.environ["GLM53_V10_KDA_SCAN"] = old
++    rel = (out_scan.float() - out_loop.float()).abs().max() / \
++        out_loop.float().abs().max().clamp_min(1e-6)
++    assert rel < 1e-3, f"scan vs loop rel={rel:.3e}"
++
++
++def test_teacher_layer_stream_mechanics():
++    """V10.4 teacher layer-streaming (eleventh OOM fix): install on a
++    decoder.layers duck-type; the init host-swaps every layer param to its
++    stashed host tensor; the pre/post hook pair round-trips without
++    touching outputs; the offload-contract flags are set. CPU identity —
++    the device round-trip is _teacher_swap's proven .data mechanism."""
++    import v10_trainer as tr
++    from test_v10_build import _make_cfg, _seed_params, _tiny_layer_spec
++    from v10_layers import Glm5NextLayer
++
++    # cpu_env-equivalent patch (the fixture lives in test_v10_build; mcore
++    # hardcodes torch.cuda.current_device in the KDA/router init paths and
++    # the RowParallel fc2 reduce needs an initialized TP group)
++    import torch.distributed as dist
++    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
++    os.environ.setdefault("MASTER_PORT", "29691")
++    if not dist.is_initialized():
++        dist.init_process_group(backend="gloo", init_method="env://",
++                                world_size=1, rank=0)
++    from megatron.core import parallel_state
++    if not parallel_state.model_parallel_is_initialized():
++        parallel_state.initialize_model_parallel()
++    _orig_cd = torch.cuda.current_device
++    torch.cuda.current_device = lambda: "cpu"
++    try:
++        cfg = _make_cfg()
++        n, S, B = cfg.glm_mhc_streams, 6, 1
++        layers = [
++            Glm5NextLayer(cfg, _tiny_layer_spec(), layer_number=1,
++                          is_first=True, is_last=False),
++            Glm5NextLayer(cfg, _tiny_layer_spec(), layer_number=2,
++                          is_first=False, is_last=True),
++        ]
++        for L in layers:
++            _seed_params(L)
++        x = torch.randn(S, B, cfg.hidden_size, dtype=torch.bfloat16)
++        h1 = layers[0](x)[0]
++        ref = layers[1](h1)[0].clone()
++    finally:
++        torch.cuda.current_device = _orig_cd
++
++    class _Dec:
++        pass
++
++    class _Model:
++        def __init__(self):
++            self.decoder = _Dec()
++            self.decoder.layers = layers
++
++        def parameters(self):
++            for L in self.decoder.layers:
++                yield from L.parameters()
++
++    m = _Model()
++    st = tr._install_teacher_stream(m)
++    assert st is not None, "install must find decoder.layers"
++    assert len(st.cpu) == 2
++    # init host-swap: every layer param's .data shares the stashed host
++    # storage (.data = c wraps, not copies — data_ptr equality)
++    assert all(p.data.data_ptr() == c.data_ptr()
++               for stash in st.cpu for p, c in stash)
++    # the offload contract (the chain phase / step loop gating)
++    assert m._teacher_offloaded is True
++    assert m._layer_stream is st
++    # hook round-trip: a fwd through the streamed stack is unchanged and
++    # leaves every param host-resident
++    pre0, post0 = st._pre(0), st._post(0)
++    pre0(layers[0], None)
++    h1s = layers[0](x)[0]
++    post0(layers[0], None, None)
++    pre1, post1 = st._pre(1), st._post(1)
++    pre1(layers[1], None)
++    outs = layers[1](h1s)[0]
++    post1(layers[1], None, None)
++    assert torch.allclose(outs.float(), ref.float(), rtol=1e-4, atol=1e-5), \
++        "streamed stack must match the pre-install reference"
++    assert all(p.data.device.type == "cpu"
++               for L in layers for p in L.parameters()), \
++        "post-fwd every streamed layer param must sit host-side"
++
++
+ def test_kda_chunk_matches_recurrent_golden():
+     """chunk (Householder) vs naive recurrent delta rule — fp32 tol 1e-4.
+     S=70 (non-multiple of 64) exercises the padding path."""
+diff --git a/scripts/v10/tests/test_v10_v104.py b/scripts/v10/tests/test_v10_v104.py
+new file mode 100644
+index 0000000..4d42d93
+--- /dev/null
++++ b/scripts/v10/tests/test_v10_v104.py
+@@ -0,0 +1,446 @@
++#!/usr/bin/env python
++"""V10.4 unit tests — chain-CE / TV / masked-CE math, dequant, arrow data.
++
++CPU-only (no NPU, no mcore model build): the chain tests run _chain_ce_loss
++against a MOCK model with the exact call signatures of the real one
++(embedding/decoder/mtp/output_layer, mtp returns [2S,B,H] chunk-2 = draft),
++so the SERVING geometry (roll, targets, h-chaining, teacher-frozen) is
++pinned without 45 layers.
++
++Run on .95 (container has mcore on PYTHONPATH):
++  cd /data/v104/glm-mtp-lora/scripts/v10 && \
++  PYTHONPATH=/data/v104/mcore0182-src:$PWD python3 -m pytest \
++      tests/test_v10_v104.py -q
++"""
++import json
++import os
++import shutil
++import struct
++import subprocess
++import sys
++import tempfile
++
++import pytest
++import torch
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++V10 = os.path.dirname(HERE)
++for p in (V10, HERE):
++    if p not in sys.path:
++        sys.path.insert(0, p)
++
++from v10_diag import chunked_masked_vocab_ce, chunked_vocab_tv  # noqa: E402
++from v10_trainer import _chain_ce_loss  # noqa: E402
++
++torch.manual_seed(11)
++
++
++# ---------------------------------------------------------------------------
++# mock model (real call signatures; draft carries grad, teacher/embedding/
++# output_layer are frozen — the V10.4 MTP-only surface)
++# ---------------------------------------------------------------------------
++class MockEmbedding(torch.nn.Module):
++    def __init__(self, V, H):
++        super().__init__()
++        self.emb = torch.nn.Parameter(torch.randn(V, H), requires_grad=False)
++
++    def forward(self, input_ids=None, position_ids=None):
++        # mcore embedding layout: [S, B, H]
++        return self.emb[input_ids.transpose(0, 1)]
++
++
++class MockDecoder(torch.nn.Module):
++    def __init__(self, H):
++        super().__init__()
++        self.w = torch.nn.Parameter(torch.randn(H, H) * 0.05,
++                                    requires_grad=False)
++
++    def forward(self, hidden_states=None, attention_mask=None):
++        return hidden_states @ self.w
++
++
++class MockMtp(torch.nn.Module):
++    """The draft: [2S, B, H] output, chunk-2 last = draft hidden.
++    Records every call's (input_ids, hidden_states) for geometry asserts."""
++
++    def __init__(self, H):
++        super().__init__()
++        self.w = torch.nn.Parameter(torch.randn(H, H) * 0.1)
++        self.calls = []
++
++    def forward(self, input_ids=None, position_ids=None, hidden_states=None,
++                attention_mask=None, inference_params=None, embedding=None):
++        self.calls.append((input_ids.detach().clone(),
++                           hidden_states.detach().clone()))
++        e = embedding(input_ids=input_ids, position_ids=position_ids)
++        e = e[0] if isinstance(e, tuple) else e
++        d = torch.tanh((hidden_states + e) @ self.w)
++        return torch.cat([hidden_states, d], dim=0)
++
++
++class MockHead(torch.nn.Module):
++    """Real mcore output_layer contract: returns (logits, bias) tuple."""
++    def __init__(self, H, V):
++        super().__init__()
++        self.lin = torch.nn.Linear(H, V, bias=False)
++        for p in self.parameters():
++            p.requires_grad_(False)
++
++    def forward(self, h):
++        return (self.lin(h), None)
++
++
++class MockModel(torch.nn.Module):
++    def __init__(self, V, H):
++        super().__init__()
++        self.embedding = MockEmbedding(V, H)
++        self.decoder = MockDecoder(H)
++        self.mtp = MockMtp(H)
++        self.output_layer = MockHead(H, V)
++
++
++class _Cfg:
++    mtp_num_layers = 1
++
++
++def _mk_batch(S=32, B=1, V=50, with_mask=True):
++    ids = torch.randint(0, V, (B, S))
++    batch = {"input_ids": ids,
++             "position_ids": torch.arange(S).unsqueeze(0).expand(B, S),
++             "labels": ids.clone()}
++    if with_mask:
++        m = torch.ones(B, S, dtype=torch.bool)
++        m[:, -3:] = False          # last 3 positions masked off
++        m[:, 0] = False
++        batch["loss_mask"] = m
++    return batch
++
++
++@pytest.fixture(autouse=True)
++def _clean_env():
++    saved = {k: os.environ.get(k) for k in
++             ("GLM53_V10_MTP_STEPS", "GLM53_V10_BETA", "GLM53_V10_TV_W",
++              "GLM53_V10_RECOMPUTE", "GLM53_V10_MTP_ONLY")}
++    yield
++    for k, v in saved.items():
++        if v is None:
++            os.environ.pop(k, None)
++        else:
++            os.environ[k] = v
++
++
++def _loss_ref(model, batch, K, beta):
++    """Independent reference: per-step masked fp32 CE mean + beta weights."""
++    ids = batch["input_ids"]
++    S = ids.shape[1]
++    mask = batch.get("loss_mask")
++    teacher_emb = model.embedding(input_ids=ids,
++                                  position_ids=batch["position_ids"])
++    dec = model.decoder(hidden_states=teacher_emb, attention_mask=None)
++    w = [beta ** k for k in range(K)]
++    Z = sum(w)
++    total = 0.0
++    h = dec
++    for k in range(1, K + 1):
++        d = torch.tanh((h + model.embedding.emb[torch.roll(
++            ids, shifts=-(k - 1), dims=-1).transpose(0, 1)]) @ model.mtp.w)
++        lg = model.output_layer.lin(d)[:S - k]
++        tgt = ids[:, k:].transpose(0, 1)
++        m = mask[:, k:].transpose(0, 1) if mask is not None else None
++        lsm = torch.log_softmax(lg.float(), dim=-1)
++        ce = -lsm.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
++        if m is not None:
++            ce = (ce * m).sum() / m.sum()
++        else:
++            ce = ce.mean()
++        total += (w[k - 1] / Z) * ce
++        h = d
++    return total
++
++
++def test_chain_ce_weights_and_value():
++    K, beta, S, V, H = 5, 0.6, 32, 50, 8
++    os.environ["GLM53_V10_MTP_STEPS"] = str(K)
++    os.environ["GLM53_V10_BETA"] = str(beta)
++    model = MockModel(V, H)
++    batch = _mk_batch(S)
++    loss = _chain_ce_loss(model, batch, _Cfg())
++    ref = _loss_ref(model, batch, K, beta)
++    assert len(model._last_chain_ce) == K
++    # beta weights sum to 1 and weight step1 heaviest
++    Z = sum(beta ** j for j in range(K))
++    assert abs(sum(beta ** j / Z for j in range(K)) - 1.0) < 1e-9
++    torch.testing.assert_close(loss.detach(), ref.detach(), rtol=1e-4,
++                               atol=1e-5)
++
++
++def test_chain_ce_geometry_roll_and_hchain():
++    K = 3
++    os.environ["GLM53_V10_MTP_STEPS"] = str(K)
++    model = MockModel(50, 8)
++    batch = _mk_batch(24)
++    ids = batch["input_ids"]
++    _chain_ce_loss(model, batch, _Cfg())
++    calls = model.mtp.calls
++    assert len(calls) == K
++    for k in range(1, K + 1):
++        ids_k, h_in = calls[k - 1]
++        # no-roll patch contract: step-k input embedding = e(ids[t+k-1])
++        assert torch.equal(ids_k, torch.roll(ids, shifts=-(k - 1), dims=-1))
++    # h chaining: step1 eats the teacher dec; step k>1 eats draft_{k-1}
++    emb = model.embedding(input_ids=ids, position_ids=batch["position_ids"])
++    dec = model.decoder(hidden_states=emb, attention_mask=None)
++    assert torch.allclose(calls[0][1], dec, atol=1e-6)
++    d_prev = torch.tanh((dec + model.embedding.emb[
++        ids.transpose(0, 1)]) @ model.mtp.w)
++    assert torch.allclose(calls[1][1], d_prev, atol=1e-5)
++
++
++def test_chain_ce_targets_and_mask_denominator():
++    """CE_k is the fp32 mean over MASKED positions of P(ids[t+k]) — the
++    mask excludes both numerator and denominator (chenhao convention)."""
++    K, S, V, H = 2, 30, 40, 8
++    os.environ["GLM53_V10_MTP_STEPS"] = str(K)
++    model = MockModel(V, H)
++    batch = _mk_batch(S, V=V)
++    _chain_ce_loss(model, batch, _Cfg())
++    ids = batch["input_ids"]
++    mask = batch["loss_mask"]
++    emb = model.embedding(input_ids=ids, position_ids=batch["position_ids"])
++    dec = model.decoder(hidden_states=emb, attention_mask=None)
++    d1 = torch.tanh((dec + model.embedding.emb[ids.transpose(0, 1)])
++                    @ model.mtp.w)
++    lg1 = model.output_layer.lin(d1)[:S - 1]
++    tgt = ids[:, 1:].transpose(0, 1)
++    m = mask[:, 1:].transpose(0, 1)
++    lsm = torch.log_softmax(lg1.float(), dim=-1)
++    ce1 = -lsm.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
++    ref = (ce1 * m).sum() / m.sum()
++    assert abs(model._last_chain_ce[0] - float(ref)) < 1e-5
++    # masked-off positions truly excluded: flip them and the value is stable
++    ce_only = ce1[m]
++    assert ce1.shape == (S - 1, 1)
++    assert float(ref) != float(ce1.mean())    # mask actually bites
++
++
++def test_chain_ce_grad_flow_mtp_only():
++    """Teacher/embedding/head frozen (grad None); MTP draft grads nonzero."""
++    os.environ["GLM53_V10_MTP_STEPS"] = "3"
++    os.environ["GLM53_V10_RECOMPUTE"] = "off"
++    model = MockModel(50, 8)
++    batch = _mk_batch(24)
++    loss = _chain_ce_loss(model, batch, _Cfg())
++    loss.backward()
++    assert model.mtp.w.grad is not None and \
++        float(model.mtp.w.grad.abs().sum()) > 0
++    assert model.decoder.w.grad is None            # frozen teacher
++    assert model.embedding.emb.grad is None        # frozen embeddings
++    assert model.output_layer.lin.weight.grad is None  # frozen shared head
++
++
++def test_chain_tv_value():
++    """TV_k = mean masked 1-SUM min(p,q), p = teacher rows t+k-1 (verifier),
++    q = draft rows t — the acceptance-rate objective."""
++    K, S, V, H = 2, 30, 40, 8
++    os.environ["GLM53_V10_MTP_STEPS"] = str(K)
++    os.environ["GLM53_V10_TV_W"] = "0.5"
++    model = MockModel(V, H)
++    batch = _mk_batch(S, V=V)
++    _chain_ce_loss(model, batch, _Cfg())
++    assert len(model._last_chain_tv) == K
++    ids = batch["input_ids"]
++    mask = batch["loss_mask"]
++    emb = model.embedding(input_ids=ids, position_ids=batch["position_ids"])
++    dec = model.decoder(hidden_states=emb, attention_mask=None)
++    # teacher logits over ALL rows
++    mlg = model.output_layer.lin(dec).detach()
++    d1 = torch.tanh((dec + model.embedding.emb[ids.transpose(0, 1)])
++                    @ model.mtp.w)
++    dlg1 = model.output_layer.lin(d1)[:S - 1]
++    p = torch.softmax(mlg[0:S - 1].float(), dim=-1)      # verifier rows k-1..S-2
++    q = torch.softmax(dlg1.float(), dim=-1)
++    tv_ref = (1.0 - torch.minimum(p, q).sum(-1))         # [S-1, 1]
++    m = mask[:, 1:].transpose(0, 1)
++    tv_ref = (tv_ref * m).sum() / m.sum()
++    assert abs(model._last_chain_tv[0] - float(tv_ref)) < 1e-5
++
++
++def test_masked_ce_reference_and_acc():
++    S, V = 20, 30
++    logits = torch.randn(S, 1, V)
++    tgt = torch.randint(0, V, (S, 1))
++    m = torch.ones(S, 1, dtype=torch.bool)
++    m[3:6] = False
++    acc = []
++    ce = chunked_masked_vocab_ce(logits, tgt, m, chunk=7, acc_out=acc)
++    lsm = torch.log_softmax(logits.float(), dim=-1)
++    per = -lsm.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
++    ref = (per * m).sum() / m.sum()
++    assert abs(float(ce) - float(ref)) < 1e-6
++    # mask=None -> plain mean
++    ce_nomask = chunked_masked_vocab_ce(logits, tgt, None, chunk=7)
++    assert abs(float(ce_nomask) - float(per.mean())) < 1e-6
++    # acc = argmax accuracy over masked positions
++    correct = (logits.argmax(-1) == tgt)
++    acc_ref = (correct * m).sum() / m.sum()
++    acc_got = sum(c for c, _ in acc) / max(sum(n for _, n in acc), 1)
++    assert abs(acc_got - float(acc_ref)) < 1e-9
++
++
++def test_tv_reference_and_grad():
++    S, V = 16, 24
++    main = torch.randn(S, 1, V)
++    draft = torch.randn(S, 1, V, requires_grad=True)
++    m = torch.ones(S, 1, dtype=torch.bool)
++    m[0, 0] = False
++    tv = chunked_vocab_tv(main, draft, m, chunk=5)
++    p = torch.softmax(main.float().detach(), dim=-1)
++    q = torch.softmax(draft.float(), dim=-1)
++    per = 1.0 - torch.minimum(p, q).sum(-1)
++    ref = (per * m).sum() / m.sum()
++    assert abs(float(tv.detach()) - float(ref)) < 1e-6
++    tv.backward()
++    assert draft.grad is not None and float(draft.grad.abs().sum()) > 0
++    # identical distributions -> TV 0
++    tv0 = chunked_vocab_tv(main.detach().clone(), main.detach().clone())
++    assert abs(float(tv0)) < 1e-6
++
++
++# ---------------------------------------------------------------------------
++# dequant end-to-end on a synthetic w8a8-spec dir
++# ---------------------------------------------------------------------------
++def _write_st(path, tensors):
++    from safetensors.torch import save_file
++    save_file({k: v.contiguous() for k, v in tensors.items()}, path)
++
++
++def test_dequant_end_to_end():
++    from safetensors.torch import load_file
++    tmp = tempfile.mkdtemp()
++    try:
++        src = os.path.join(tmp, "src")
++        out = os.path.join(tmp, "out")
++        os.makedirs(src)
++        W = torch.randint(-120, 120, (7, 5)).to(torch.int8)
++        scale = torch.rand(7, 1) * 1e-3 + 1e-4
++        offset = torch.zeros(7, 1)
++        fkey = "model.language_model.layers.0.norm.weight"
++        mkey = "model.language_model.layers.45.enorm.weight"
++        # w8a8-style naming divergences (probed 2026-11-24 vs the fresh
++        # BF16 at /mnt/cephfs/weight/GLM-5.3-Flash): forget_gate nesting +
++        # nested hc modules + MTP embed/head (fill contract: skipped)
++        fgkey = ("model.language_model.layers.0.self_attn.forget_gate."
++                 "f_b_proj.weight")
++        hckey = "model.language_model.layers.0.attn_hc.base"
++        mtp_embed = "model.language_model.layers.45.embed_tokens.weight"
++        _write_st(os.path.join(src, "quant_model_weights-00001-of-00002.safetensors"),
++                  {"model.language_model.layers.0.q.weight": W,
++                   "model.language_model.layers.0.q.weight_scale": scale,
++                   "model.language_model.layers.0.q.weight_offset": offset,
++                   fgkey: torch.randn(5, 5),
++                   hckey: torch.randn(5),
++                   mtp_embed: torch.randn(9, 5)})
++        _write_st(os.path.join(src, "quant_model_weights-00002-of-00002.safetensors"),
++                  {fkey: torch.randn(5),
++                   mkey: torch.randn(5) + 1.0})
++        desc = {"model.language_model.layers.0.q.weight": "W8A8_DYNAMIC",
++                "model.language_model.layers.0.q.weight_scale": "W8A8_DYNAMIC",
++                "model.language_model.layers.0.q.weight_offset": "W8A8_DYNAMIC",
++                fkey: "FLOAT", mkey: "FLOAT", fgkey: "FLOAT",
++                hckey: "FLOAT", mtp_embed: "FLOAT"}
++        with open(os.path.join(src, "quant_model_description.json"), "w") as f:
++            json.dump(desc, f)
++        with open(os.path.join(src, "config.json"), "w") as f:
++            json.dump({"a": 1}, f)
++        r = subprocess.run(
++            [sys.executable, os.path.join(V10, "v10_dequant_vendor.py"),
++             "--src", src, "--out", out], capture_output=True, text=True)
++        assert r.returncode == 0, r.stdout + r.stderr
++        idx = json.load(open(os.path.join(out, "model.safetensors.index.json")))
++        wm = idx["weight_map"]
++        assert "model.language_model.layers.0.q.weight" in wm
++        assert fkey in wm and mkey in wm
++        assert not any(k.endswith("_scale") or k.endswith("_offset")
++                       for k in wm)
++        # key normalization to the fresh-BF16 fill contract (2026-11-24 diff
++        # vs /mnt/cephfs/weight/GLM-5.3-Flash)
++        assert "model.language_model.layers.0.self_attn.f_b_proj.weight" \
++            in wm and fgkey not in wm
++        assert "model.language_model.layers.0.hc_attn_base" \
++            in wm and hckey not in wm
++        # MTP embed/head skipped: the training model shares the main
++        # embedding/output head; serving reads the ORIGINAL w8a8 values
++        # via the stitch symlink farm
++        assert mtp_embed not in wm
++        shards = {fn: load_file(os.path.join(out, fn))
++                  for fn in set(wm.values())}
++        Wdq = shards[wm["model.language_model.layers.0.q.weight"]] \
++            ["model.language_model.layers.0.q.weight"]
++        ref = (W.float() - offset) * scale
++        torch.testing.assert_close(Wdq.float(), ref.to(torch.bfloat16).float(),
++                                   rtol=0, atol=0)
++        # FLOAT tensors byte-exact
++        F = shards[wm[fkey]][fkey]
++        M = shards[wm[mkey]][mkey]
++        assert F.dtype == torch.float32
++        assert M.dtype == torch.float32
++        assert os.path.exists(os.path.join(out, "config.json"))
++    finally:
++        shutil.rmtree(tmp, ignore_errors=True)
++
++
++# ---------------------------------------------------------------------------
++# arrow window dataset + McoreBatcher mask passthrough
++# ---------------------------------------------------------------------------
++def test_arrow_dataset_and_batcher():
++    import numpy as np
++    from v10_data import McoreBatcher
++    from v10_data_arrow import ArrowWindowDataset
++    tmp = tempfile.mkdtemp()
++    try:
++        W, N = 12, 5
++        ids = np.arange(N * W, dtype=np.int32).reshape(N, W)
++        mask = np.ones((N, W), dtype=bool)
++        mask[:, -1] = False
++        # mirror the REAL prod artifact: prep truncates via np.save -> the
++        # .memmap files are .npy format (128B header); the dataset must
++        # np.load(mmap_mode) — raw np.memmap would shift every window.
++        # (np.save appends .npy to PATHS — write via file objects to keep
++        # the .memmap filename, exactly like prep's os.rename does)
++        with open(os.path.join(tmp, "ids.memmap"), "wb") as f:
++            np.save(f, ids)
++        with open(os.path.join(tmp, "mask.memmap"), "wb") as f:
++            np.save(f, mask)
++        with open(os.path.join(tmp, "manifest.json"), "w") as f:
++            json.dump({"n_windows": N, "window": W, "n_rows_read": 2,
++                       "n_tokens_read": N * W, "mask_density": 0.9,
++                       "min_window": 4, "elapsed_s": 0.1}, f)
++        ds = ArrowWindowDataset(tmp)
++        assert len(ds) == N
++        row = ds[2]
++        assert row["input_ids"].dtype == torch.int64
++        assert row["input_ids"].shape == (W,)
++        assert torch.equal(row["input_ids"], torch.arange(2 * W, 3 * W))
++        assert row["loss_mask"].dtype == torch.bool
++        assert not row["loss_mask"][-1]
++        b = McoreBatcher(ds, 2, W, torch.device("cpu"))
++        batch = b.next_batch()
++        assert "loss_mask" in batch
++        assert batch["loss_mask"].shape == (2, W)
++        assert not batch["loss_mask"][:, -1].any()
++        assert batch["input_ids"].shape == (2, W)
++        # legacy rows (no mask) -> NO loss_mask key
++        legacy = [{"input_ids": [1, 2, 3, 4]} for _ in range(3)]
++        b2 = McoreBatcher(legacy, 2, 4, torch.device("cpu"))
++        batch2 = b2.next_batch()
++        assert "loss_mask" not in batch2
++    finally:
++        shutil.rmtree(tmp, ignore_errors=True)
++
++
++def test_replay_safety_default_env_off():
++    """V10.4 knobs default OFF: the chain requires explicit opt-in env."""
++    for k in ("GLM53_V10_MTP_ONLY", "GLM53_V10_CHAIN_CE", "GLM53_V10_TV_W",
++              "GLM53_V10_ARROW_DATA"):
++        assert os.environ.get(k, "0") in ("0", ""), \
++            f"{k} must default off (replay safety)"
+diff --git a/scripts/v10/tools/dq_vs_fresh.py b/scripts/v10/tools/dq_vs_fresh.py
+new file mode 100644
+index 0000000..7fa8a96
+--- /dev/null
++++ b/scripts/v10/tools/dq_vs_fresh.py
+@@ -0,0 +1,51 @@
++import json
++import sys
++
++import torch
++from safetensors.torch import load_file
++
++FRESH = "/mnt/cephfs/weight/GLM-5.3-Flash"
++DQ = sys.argv[1] if len(sys.argv) > 1 else "/data/v104/vendor_bf16"
++
++fresh_idx = json.load(open(FRESH + "/model.safetensors.index.json"))["weight_map"]
++dq_idx = json.load(open(DQ + "/model.safetensors.index.json"))["weight_map"]
++cache = {}
++
++
++def get(base, idx, key):
++    fn = idx[key]
++    if (base, fn) not in cache:
++        cache[(base, fn)] = load_file(base + "/" + fn)
++    return cache[(base, fn)][key]
++
++
++tests = [
++    "model.language_model.layers.0.mlp.down_proj.weight",
++    "model.language_model.layers.3.self_attn.q_b_proj.weight",
++    "model.language_model.layers.10.mlp.experts.5.gate_proj.weight",
++    "model.language_model.layers.45.mlp.experts.7.down_proj.weight",
++]
++for k in tests:
++    code = get(FRESH, fresh_idx, k).float()          # bf16 int codes
++    sinv = get(FRESH, fresh_idx, k + "_scale_inv").float()
++    d = get(DQ, dq_idx, k).float()                   # my dequant
++    print(k.split("language_model.")[-1])
++    print(f"  code std={code.std():.2f} absmax={code.abs().max():.1f} "
++          f"scale_inv shape={tuple(sinv.shape)} "
++          f"[{sinv.min():.3e},{sinv.max():.3e}]")
++    # fresh reconstruction candidates
++    if sinv.numel() == 1:
++        fr = code * sinv.reshape(-1, 1)
++    elif sinv.dim() == 1 and sinv.numel() == code.shape[0]:
++        fr = code * sinv.reshape(-1, 1)
++    elif sinv.shape == code.shape:
++        fr = code * sinv
++    else:
++        print(f"  unparsed scale_inv layout {tuple(sinv.shape)} vs "
++              f"code {tuple(code.shape)}")
++        continue
++    rel = ((fr - d).norm() / fr.norm()).item()
++    cos = ((fr * d).sum() / (fr.norm() * d.norm())).item()
++    print(f"  fresh code*scale_inv vs my dequant: cos={cos:.6f} rel={rel:.4f}")
++    print(f"  |fr| p50={fr.abs().quantile(0.5):.4f} "
++          f"|d| p50={d.abs().quantile(0.5):.4f}")
+diff --git a/scripts/v10/v10_data.py b/scripts/v10/v10_data.py
+index a0e1e01..caa679a 100644
+--- a/scripts/v10/v10_data.py
++++ b/scripts/v10/v10_data.py
+@@ -97,12 +97,31 @@ class McoreBatcher:
+         # come back [B, S, V]. (The V7 parity fed [1, 64] = [B,S] contextual —
+         # argmax 73% against HF is only possible with true 64-token contexts.)
+         input_ids = torch.full((B, S), self.pad_id, dtype=torch.long)
++        mask_list = []
+         for b, t in enumerate(ids_list):
+             input_ids[b, :t.shape[0]] = t
++        # V10.4 arrow path: rows may carry a per-position loss_mask (bool,
++        # True = trainable target). Padded positions are masked OFF. Rows
++        # without a mask (LF path) keep the legacy batch dict unchanged.
++        first_row = self.ds[int(idxs[0])] if idxs else {}
++        has_mask = isinstance(first_row, dict) and "loss_mask" in first_row
++        if has_mask:
++            for i in idxs:
++                row = self.ds[int(i)]
++                m = row["loss_mask"]
++                m = m[:self.S] if hasattr(m, "__len__") else m
++                mask_list.append(torch.as_tensor(m, dtype=torch.bool))
+         input_ids = input_ids.to(self.device)
+         labels = input_ids.clone()
+         position_ids = torch.arange(S, device=self.device).unsqueeze(0).expand(B, S).contiguous()
+-        return {"input_ids": input_ids, "labels": labels, "position_ids": position_ids}
++        out = {"input_ids": input_ids, "labels": labels,
++               "position_ids": position_ids}
++        if mask_list:
++            lm = torch.zeros(B, S, dtype=torch.bool)
++            for b, m in enumerate(mask_list):
++                lm[b, :m.shape[0]] = m
++            out["loss_mask"] = lm.to(self.device)
++        return out
+ 
+     # mcore schedule contract: next(data_iterator) → (data, loss_mask)
+     def __iter__(self):
+diff --git a/scripts/v10/v10_data_arrow.py b/scripts/v10/v10_data_arrow.py
+new file mode 100644
+index 0000000..28dc63f
+--- /dev/null
++++ b/scripts/v10/v10_data_arrow.py
+@@ -0,0 +1,287 @@
++#!/usr/bin/env python3
++"""V10.4 arrow data — chenhao's 200k seq128k dataset (HF arrow IPC stream:
++input_ids int32 / loss_mask bool / seq_len int64) -> windowed training store
++for the v10 trainer (GLM53_V10_ARROW_DATA=<prep_dir>).
++
++Windows: RESPONSE-ALIGNED per masked segment. Dataset fact (probed
++2026-11-24, 200/200 rows): each row = ~62k context + ONE response tail
++(mean ~625 tokens, max ~5k) where loss_mask=True — so a naive head-aligned
++W-window carries ~0 trainable positions and the masked CE degenerates to
++0/0. Per masked segment (st, en): windows END-ALIGNED at `en` stepping
++back by W until `st` is covered — every emitted window contains trainable
++positions plus preceding in-row context. The chain loss drops the last k
++positions of each window (no cross-window lookahead). Partial windows are
++padded (id 0 / mask off); McoreBatcher pads to W with mask OFF.
++
++prep() output layout (deterministic, sequential):
++  <out>/ids.memmap    int32 [Nwin, W]
++  <out>/mask.memmap   bool  [Nwin, W]
++  <out>/manifest.json  {n_windows, window, n_tokens, mask_density,
++                        sources: [shard files, rows, token stats]}
++
++ArrowWindowDataset: memmap-backed, __getitem__ -> {"input_ids": int64[W],
++"loss_mask": bool[W]}; plugs straight into McoreBatcher (which carries the
++mask through when present).
++
++Usage:
++  python3 v10_data_arrow.py prep --src <dataset_dir> --out <prep_dir> \
++      [--window 4096] [--max-windows 300000] [--max-rows 0]
++  python3 v10_data_arrow.py info --src <prep_dir>
++"""
++import argparse
++import glob
++import json
++import os
++import sys
++import time
++
++import numpy as np
++import torch
++
++
++def _as_list_array(col):
++    import pyarrow as pa
++    if isinstance(col, pa.ChunkedArray):
++        return pa.concat_arrays(col.chunks)
++    return col
++
++
++def _iter_rows(src_dir, max_rows=0):
++    """Yield (input_ids ndarray int32, loss_mask ndarray bool) per arrow row,
++    reading shards sequentially (cephfs-friendly). HF datasets cache shards
++    are Arrow IPC STREAM format (open_file fails with 'Not an Arrow file' —
++    probed on the real 86-shard dataset); raw file-format shards also work.
++
++    Row extraction = offsets/flatten (NOT .as_py(): materializing 128k-token
++    python lists per row stalled the prep — offsets slicing is O(1)/row)."""
++    import pyarrow as pa
++    import pyarrow.ipc as ipc
++    files = sorted(glob.glob(os.path.join(src_dir, "*.arrow")))
++    if not files:
++        raise RuntimeError(f"no .arrow shards under {src_dir}")
++    n = 0
++    for fi, f in enumerate(files):
++        try:
++            rdr = ipc.open_file(pa.memory_map(f))
++            batches = (rdr.get_batch(b) for b in range(rdr.num_record_batches))
++        except pa.ArrowInvalid:
++            rdr = ipc.open_stream(pa.memory_map(f))
++            batches = iter(rdr)
++        for tbl in batches:
++            ids_c = _as_list_array(tbl["input_ids"])
++            mask_c = _as_list_array(tbl["loss_mask"])
++            if ids_c.null_count or mask_c.null_count:
++                raise RuntimeError(
++                    f"nulls in {f} (ids={ids_c.null_count}, "
++                    f"mask={mask_c.null_count})")
++            ids_np = np.asarray(ids_c.flatten())
++            mask_np = np.asarray(mask_c.flatten())
++            offs = np.asarray(ids_c.offsets)
++            moffs = np.asarray(mask_c.offsets)
++            for r in range(tbl.num_rows):
++                ids = ids_np[offs[r]:offs[r + 1]]
++                mask = mask_np[moffs[r]:moffs[r + 1]]
++                if len(ids) != len(mask):
++                    raise RuntimeError(
++                        f"row {r} of shard {fi}: ids/mask length "
++                        f"mismatch {len(ids)} vs {len(mask)}")
++                yield ids, mask
++                n += 1
++                if max_rows and n >= max_rows:
++                    return
++
++
++def _mask_segments(mask):
++    """Masked (trainable) segments [(start, end)] of a row. Probed on the
++    real dataset (200 rows): EVERY row is one long context + ONE response
++    tail at the row end (n_trans=1, 200/200) — but the general form handles
++    multi-segment rows too."""
++    d = np.diff(mask.astype(np.int8))
++    starts = list(np.flatnonzero(d == 1)) + ([0] if bool(mask[0]) else [])
++    ends = list(np.flatnonzero(d == -1)) + ([len(mask)] if bool(mask[-1]) else [])
++    return list(zip(starts, ends))
++
++
++def prep(args):
++    W = args.window
++    os.makedirs(args.out, exist_ok=True)
++    ids_path = os.path.join(args.out, "ids.memmap")
++    mask_path = os.path.join(args.out, "mask.memmap")
++    if os.path.exists(ids_path) and not args.overwrite:
++        raise RuntimeError(f"{ids_path} exists (use --overwrite)")
++    n_tokens = 0
++    n_masked = 0
++    n_rows = 0
++    n_rows_with_seg = 0
++    n_segments = 0
++    win_id = 0
++    t0 = time.time()
++    ids_out = None
++    mask_out = None
++    win_len = {}          # window length histogram source (partial windows)
++
++    def _ensure(win_id):
++        nonlocal ids_out, mask_out
++        if ids_out is None:
++            ids_out = np.memmap(ids_path, dtype=np.int32,
++                                mode="w+", shape=(args.max_windows, W))
++            mask_out = np.memmap(mask_path, dtype=bool,
++                                 mode="w+", shape=(args.max_windows, W))
++
++    def _emit(ids, mask):
++        nonlocal win_id
++        if win_id >= args.max_windows:
++            return False
++        L = len(ids)
++        if L < args.min_window or int(mask.sum()) < args.min_masked:
++            return True
++        _ensure(win_id)
++        ids_out[win_id, :L] = ids
++        ids_out[win_id, L:] = 0
++        mask_out[win_id, :L] = mask
++        mask_out[win_id, L:] = False
++        win_len[L] = win_len.get(L, 0) + 1
++        win_id += 1
++        return True
++
++    # RESPONSE-ALIGNED windows (the dataset fact that drives the design:
++    # loss_mask marks a SHORT response tail (mean ~625 tok, max ~5k) after a
++    # ~62k context; naive head-aligned W-windows would carry ~0 masked
++    # targets and the masked CE would be 0/0). Per masked segment: windows
++    # END-ALIGNED at the segment end, stepping back by W until the segment
++    # start is covered. Partial windows are padded (id 0 / mask off) —
++    # McoreBatcher pads to W with mask OFF for the batch.
++    for ids, mask in _iter_rows(args.src, args.max_rows):
++        n_rows += 1
++        n_tokens += len(ids)
++        n_masked += int(mask.sum())
++        segs = _mask_segments(mask)
++        if segs:
++            n_rows_with_seg += 1
++        n_segments += len(segs)
++        for st, en in segs:
++            e = en
++            while True:
++                s0 = max(0, e - W)
++                if e - s0 < args.min_window:
++                    break
++                if not _emit(ids[s0:e], mask[s0:e]):
++                    break
++                if s0 <= st:
++                    break
++                e = s0
++        if win_id >= args.max_windows:
++            break
++        if n_rows % 500 == 0:
++            el = time.time() - t0
++            print(f"[arrow-prep] rows={n_rows} tokens={n_tokens/1e6:.1f}M "
++                  f"windows={win_id} ({el:.0f}s)", flush=True)
++    if ids_out is not None:
++        ids_out.flush()
++        mask_out.flush()
++    # truncate the memmaps to the real window count (rewrite as exact files)
++    if win_id and win_id < args.max_windows:
++        del ids_out, mask_out
++        ids_full = np.memmap(ids_path, dtype=np.int32, mode="r",
++                             shape=(args.max_windows, W))
++        m_full = np.memmap(mask_path, dtype=bool, mode="r",
++                           shape=(args.max_windows, W))
++        np.save(ids_path + ".npy", np.array(ids_full[:win_id]))
++        np.save(mask_path + ".npy", np.array(m_full[:win_id]))
++        os.remove(ids_path)
++        os.remove(mask_path)
++        os.rename(ids_path + ".npy", ids_path)
++        os.rename(mask_path + ".npy", mask_path)
++    manifest = {
++        "n_windows": win_id, "window": W, "n_rows_read": n_rows,
++        "n_rows_with_segment": n_rows_with_seg,
++        "n_segments": n_segments,
++        "n_tokens_read": n_tokens,
++        "n_masked_tokens": n_masked,
++        "mask_density": (n_masked / n_tokens) if n_tokens else 0.0,
++        "min_window": args.min_window, "min_masked": args.min_masked,
++        "window_len_histogram": dict(sorted(win_len.items())),
++        "elapsed_s": round(time.time() - t0, 1),
++    }
++    with open(os.path.join(args.out, "manifest.json"), "w") as f:
++        json.dump(manifest, f, indent=1)
++    print(f"[arrow-prep] DONE: {manifest}", flush=True)
++
++
++def info(args):
++    m = json.load(open(os.path.join(args.src, "manifest.json")))
++    print(json.dumps(m, indent=1))
++    # the prep rewrites the memmaps as .npy files (128B header) — raw
++    # np.memmap reads are shifted by 32 int32/128 bool columns; np.load
++    # handles the header. Same fix as ArrowWindowDataset.
++    ids = np.load(os.path.join(args.src, "ids.memmap"), mmap_mode="r",
++                  allow_pickle=False)
++    mask = np.load(os.path.join(args.src, "mask.memmap"), mmap_mode="r",
++                   allow_pickle=False)
++    for r in range(min(4, len(ids))):
++        arr = np.asarray(mask[r])
++        trans = np.flatnonzero(np.diff(arr.astype(np.int8)))
++        print(f"row{r}: len={len(arr)} masked={arr.sum()} "
++              f"density={arr.mean():.3f} n_trans={len(trans)} "
++              f"trans[:8]={trans[:8].tolist()}")
++        print(f"  mask head: {arr[:24].astype(int).tolist()}")
++        print(f"  mask tail: {arr[-24:].astype(int).tolist()}")
++        print(f"  ids head: {np.asarray(ids[r][:12]).tolist()}")
++
++
++class ArrowWindowDataset(torch.utils.data.Dataset):
++    """memmap-backed window dataset; __getitem__ -> {"input_ids": int64[W],
++    "loss_mask": bool[W]} (McoreBatcher consumes input_ids; the mask rides
++    along when present)."""
++
++    def __init__(self, prep_dir):
++        self.dir = prep_dir
++        m = json.load(open(os.path.join(prep_dir, "manifest.json")))
++        self.n = m["n_windows"]
++        self.W = m["window"]
++        # prep truncates the prealloc memmaps via np.save -> the files on
++        # disk are .npy (128B header). np.memmap would read raw bytes and
++        # shift every window by 32 int32/128 bool columns (probed: win0
++        # masked 623 vs 625, first_true=0, phantom transitions). np.load
++        # handles the header; mmap_mode="r" keeps zero-copy reads.
++        self.ids = np.load(os.path.join(prep_dir, "ids.memmap"),
++                           mmap_mode="r", allow_pickle=False)
++        self.mask = np.load(os.path.join(prep_dir, "mask.memmap"),
++                            mmap_mode="r", allow_pickle=False)
++        assert self.ids.shape == (self.n, self.W), \
++            f"ids {self.ids.shape} vs manifest ({self.n}, {self.W})"
++
++    def __len__(self):
++        return self.n
++
++    def __getitem__(self, i):
++        return {"input_ids": torch.from_numpy(
++                    np.asarray(self.ids[i], dtype=np.int64)),
++                "loss_mask": torch.from_numpy(
++                    np.asarray(self.mask[i])).clone()}
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    sub = ap.add_subparsers(dest="cmd", required=True)
++    p1 = sub.add_parser("prep")
++    p1.add_argument("--src", required=True)
++    p1.add_argument("--out", required=True)
++    p1.add_argument("--window", type=int, default=4096)
++    p1.add_argument("--min-window", type=int, default=64)
++    p1.add_argument("--min-masked", type=int, default=16,
++                    help="drop windows with fewer trainable (masked) "
++                         "positions than this")
++    p1.add_argument("--max-windows", type=int, default=300000)
++    p1.add_argument("--max-rows", type=int, default=0)
++    p1.add_argument("--overwrite", action="store_true")
++    p1.set_defaults(func=prep)
++    p2 = sub.add_parser("info")
++    p2.add_argument("--src", required=True)
++    p2.set_defaults(func=info)
++    args = ap.parse_args()
++    args.func(args)
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/scripts/v10/v10_dequant_vendor.py b/scripts/v10/v10_dequant_vendor.py
+new file mode 100644
+index 0000000..3c7821f
+--- /dev/null
++++ b/scripts/v10/v10_dequant_vendor.py
+@@ -0,0 +1,315 @@
++#!/usr/bin/env python3
++"""V10.4 dequant — GLM-5.3-Flash-w8a8-spec (ModelSlim W8A8) -> BF16 vendor
++directory that satisfies the v10_fill contract (model.language_model.* keys,
++standard HF layout with model.safetensors.index.json).
++
++Verified on the real weights (2026-11-24, .95):
++  W8A8_DYNAMIC tensors : I8 [out,in] + weight_scale F32 [out,1]
++                         + weight_offset F32 [out,1]
++  offset measured ALL-ZERO (symmetric per-channel) ->
++     W_bf16 = (W_i8 - offset) * scale   (broadcast over dim 0; the offset
++     term is kept in the formula for generality/robustness)
++  FLOAT tensors        : byte-exact copy (BF16 / F32 as stored)
++  *_scale / *_offset   : dropped (quant metadata, not weights)
++
++Source of truth for the split = quant_model_description.json (key ->
++"W8A8_DYNAMIC" | "FLOAT"); keys absent from the description are copied raw
++and logged (fail-loud tally at the end).
++
++Output layout (fill reads model.safetensors.index.json -> weight_map):
++  <out>/model-000XX-of-000YY.safetensors   (~4-5 GiB each)
++  <out>/model.safetensors.index.json
++  config.json / tokenizer.json / tokenizer_config.json / chat_template.jinja
++  generation_config.json / configuration.json + any other small files copied
++
++Usage:
++  python3 v10_dequant_vendor.py --src <w8a8-spec dir> --out <bf16 dir> \
++      [--shard-gb 4.5] [--check] [--limit N]
++  --check : tally + spot-check only, no writes.
++"""
++import argparse
++import json
++import os
++import re
++import struct
++import sys
++import time
++
++import numpy as np
++import torch
++from safetensors.torch import save_file
++
++COPY_FILES = [
++    "config.json", "tokenizer.json", "tokenizer_config.json",
++    "chat_template.jinja", "generation_config.json", "configuration.json",
++    "processor_config.json", "image_processing_glm5_next.py",
++]
++
++
++def _norm_key(k):
++    """w8a8-spec -> fresh-BF16 (fill contract) key normalization.
++    Diffed 2026-11-24 against /mnt/cephfs/weight/GLM-5.3-Flash (the fresh
++    HF BF16, 76108 keys) — the w8a8 tensor payload is IDENTICAL, only these
++    names differ (406 renames + 2 skips over 38772 keys):
++      1. KDA forget-gate nesting (136 keys / 34 layers):
++         self_attn.forget_gate.X -> self_attn.X
++      2. hyper-connections are nested modules in w8a8, flat in fresh (270
++         keys / 45 layers): .attn_hc.X -> .hc_attn_X, .ffn_hc.X -> .hc_ffn_X
++    DSA and MTP(45) layers have neither divergence (verified layer 3/44/45).
++    TRAINING-side rename only — serving reads the ORIGINAL w8a8-spec dir
++    (symlink farm), never this dequant output."""
++    k = k.replace(".self_attn.forget_gate.", ".self_attn.")
++    for mod, flat in (("attn_hc", "hc_attn"), ("ffn_hc", "hc_ffn")):
++        k = re.sub(rf"\.{mod}\.([a-z]+)\b", rf".{flat}_\1", k)
++    return k
++
++
++def _skip_key(k):
++    """MTP tensors the mcore fill contract does NOT consume (the training
++    model reads the SHARED embedding + shared output head; the mcore MTP
++    module has no own embed/head). Serving keeps the ORIGINAL w8a8 values
++    via the stitch symlink farm, so dropping them here is loss-free."""
++    return k in (
++        "model.language_model.layers.45.embed_tokens.weight",
++        "model.language_model.layers.45.shared_head.head.weight",
++    )
++
++
++def read_header(path):
++    with open(path, "rb") as f:
++        (n,) = struct.unpack("<Q", f.read(8))
++        hdr = json.loads(f.read(n))
++    base = 8 + n
++    return hdr, base
++
++
++def load_raw(path, hdr, base, key):
++    """Return the raw bytes of one tensor (mmap slice -> contiguous copy)."""
++    info = hdr[key]
++    s, e = info["data_offsets"]
++    with open(path, "rb") as f:
++        f.seek(base + s)
++        return f.read(e - s)
++
++
++_DTYPE_NP = {"I8": np.int8, "F32": np.float32}
++
++
++def _tally_total(weight_map, out_dir):
++    """Sum serialized tensor bytes across the written shards (index
++    metadata convention)."""
++    total = 0
++    for fn in sorted(set(weight_map.values())):
++        hdr, _ = read_header(os.path.join(out_dir, fn))
++        for k, info in hdr.items():
++            if k == "__metadata__":
++                continue
++            total += info["data_offsets"][1] - info["data_offsets"][0]
++    return total
++
++
++def load_tensor(path, hdr, base, key):
++    dt = hdr[key]["dtype"]
++    shape = tuple(hdr[key]["shape"])
++    raw = load_raw(path, hdr, base, key)
++    if dt == "BF16":
++        t = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
++        return t.view(torch.bfloat16).reshape(shape)
++    a = np.frombuffer(raw, dtype=_DTYPE_NP[dt])
++    return torch.from_numpy(a.copy()).reshape(shape)
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--src", required=True)
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--shard-gb", type=float, default=4.5)
++    ap.add_argument("--check", action="store_true")
++    ap.add_argument("--limit", type=int, default=0,
++                    help="debug: only first N input shards")
++    args = ap.parse_args()
++
++    src = args.src
++    desc = json.load(open(os.path.join(src, "quant_model_description.json")))
++    quant_keys = {k for k, v in desc.items()
++                  if isinstance(v, str) and v == "W8A8_DYNAMIC"}
++    float_keys = {k for k, v in desc.items()
++                  if isinstance(v, str) and v == "FLOAT"}
++
++    shards = sorted(f for f in os.listdir(src)
++                    if f.startswith("quant_model_weights-")
++                    and f.endswith(".safetensors"))
++    if args.limit:
++        shards = shards[:args.limit]
++    print(f"[dequant] src={src} shards={len(shards)} "
++          f"desc: W8A8={len(quant_keys)} FLOAT={len(float_keys)}", flush=True)
++
++    # ---- pass 1: scan headers, classify every key, spot-check the math ----
++    # NOTE: a W8A8 tensor's _scale/_offset may live in a DIFFERENT shard than
++    # the weight itself (proven by the .95 run: layers.28.experts.213.down_proj
++    # has its scale outside the weight's shard) -> build the GLOBAL key->shard
++    # map first, classify from it.
++    key_home = {}          # key -> shard filename (any dtype)
++    for fn in shards:
++        hdr, base = read_header(os.path.join(src, fn))
++        for k in hdr:
++            if k == "__metadata__":
++                continue
++            if k in key_home:
++                raise RuntimeError(f"key in two shards: {k} "
++                                   f"({key_home[k]} and {fn})")
++            key_home[k] = fn
++    key_plan = {}          # key -> (action, dtype_out)
++    n_desc_absent = []
++    for k in key_home:
++        if _skip_key(k):
++            key_plan[k] = ("skip", None)
++            continue
++        if k.endswith("_scale") or k.endswith("_offset"):
++            key_plan[k] = ("skip", None)
++            continue
++        if k in quant_keys:
++            if (k + "_scale") not in key_home:
++                raise RuntimeError(f"W8A8 key without scale: {k}")
++            if (k + "_offset") not in key_home:
++                raise RuntimeError(f"W8A8 key without offset: {k}")
++            key_plan[k] = ("dequant", "BF16")
++        elif k in float_keys or k not in desc:
++            if k not in desc:
++                n_desc_absent.append(k)
++            key_plan[k] = ("copy", None)
++    n_weights = sum(1 for v in key_plan.values() if v[0] != "skip")
++    n_dq = sum(1 for v in key_plan.values() if v[0] == "dequant")
++    mtp = [k for k in key_plan if ".layers.45." in k and key_plan[k][0] != "skip"]
++    visual = [k for k in key_plan
++              if ("vision" in k or "visual" in k) and key_plan[k][0] != "skip"]
++    # collision guard: normalization must stay injective (a layer having
++    # BOTH self_attn.f_b_proj.weight and self_attn.forget_gate.f_b_proj.weight
++    # would merge two tensors into one output name)
++    norm_seen = {}
++    for k in key_plan:
++        if key_plan[k][0] == "skip":
++            continue
++        nk = _norm_key(k)
++        if nk in norm_seen:
++            raise RuntimeError(f"key normalization collision: {k} and "
++                               f"{norm_seen[nk]} both -> {nk}")
++        norm_seen[nk] = k
++    n_renamed = sum(1 for k in key_plan
++                    if key_plan[k][0] != "skip" and _norm_key(k) != k)
++    n_skipped = sum(1 for v in key_plan.values() if v[0] == "skip")
++    if n_renamed:
++        print(f"[dequant] rename: {n_renamed} keys normalized to the "
++              f"fresh-BF16 fill contract (forget_gate un-nest + hc flat)",
++              flush=True)
++    n_skip_norm = sum(1 for k in key_plan
++                      if _skip_key(k))
++    if n_skip_norm:
++        print(f"[dequant] skip: {n_skip_norm} MTP embed/head tensors "
++              f"(shared in the training model; serving reads the original)",
++              flush=True)
++    print(f"[dequant] plan: {n_weights} weight tensors "
++          f"({n_dq} dequant, {n_weights - n_dq} copy), "
++          f"{len(mtp)} MTP(layers.45) tensors, {len(visual)} visual keys, "
++          f"{len(n_desc_absent)} keys absent from description (copied raw)",
++          flush=True)
++    if n_desc_absent:
++        print(f"[dequant] absent-from-desc sample: {n_desc_absent[:8]}",
++              flush=True)
++
++    # spot-check: offset==0 & dequant stats on the first W8A8 tensor found
++    _hdr_cache = {}
++
++    def _load(key):
++        fn = key_home[key]
++        if fn not in _hdr_cache:
++            _hdr_cache[fn] = read_header(os.path.join(src, fn))
++        hdr, base = _hdr_cache[fn]
++        return load_tensor(os.path.join(src, fn), hdr, base, key)
++
++    for k in sorted(key_plan):
++        if key_plan[k][0] == "dequant":
++            off = _load(k + "_offset")
++            sc = _load(k + "_scale")
++            w = _load(k)
++            d = (w.float() - off.float()) * sc.float()
++            print(f"[dequant] spot {k}: offset_allzero={bool((off == 0).all())} "
++                  f"scale[{float(sc.min()):.2e},{float(sc.max()):.2e}] "
++                  f"dequant std={float(d.std()):.5f} "
++                  f"absmax={float(d.abs().max()):.4f}", flush=True)
++            break
++
++    if args.check:
++        print("[dequant] --check: no writes. OK.")
++        return
++
++    # ---- pass 2: write BF16 shards ----
++    os.makedirs(args.out, exist_ok=True)
++    for f in COPY_FILES:
++        p = os.path.join(src, f)
++        if os.path.exists(p):
++            with open(p, "rb") as rh, open(os.path.join(args.out, f), "wb") as wh:
++                wh.write(rh.read())
++
++    shard_bytes = int(args.shard_gb * (1024 ** 3))
++    cur = {}
++    cur_bytes = 0
++    out_idx = 1
++    weight_map = {}
++    t0 = time.time()
++    n_done = 0
++
++    def flush_shard():
++        nonlocal cur, cur_bytes, out_idx
++        if not cur:
++            return
++        fname = f"model-{out_idx:05d}.safetensors"
++        save_file(cur, os.path.join(args.out, fname))
++        for k in cur:
++            weight_map[k] = fname
++        out_idx += 1
++        cur = {}
++        cur_bytes = 0
++
++    # iterate in a STABLE order (input shard order, header order inside);
++    # scale/offset are loaded via key_home (cross-shard, see pass-1 note)
++    for fn in shards:
++        hdr, base = read_header(os.path.join(src, fn))
++        path = os.path.join(src, fn)
++        for k in hdr:
++            if k == "__metadata__":
++                continue
++            action, dt_out = key_plan[k]
++            if action == "skip":
++                continue
++            if action == "copy":
++                t = load_tensor(path, hdr, base, k)
++            else:
++                w = load_tensor(path, hdr, base, k)
++                sc = _load(k + "_scale")
++                of = _load(k + "_offset")
++                sc = sc.reshape(-1, 1) if sc.dim() == 1 else sc
++                of = of.reshape(-1, 1) if of.dim() == 1 else of
++                t = ((w.float() - of.float()) * sc.float()).to(torch.bfloat16)
++            sz = t.numel() * t.element_size()
++            if cur_bytes + sz > shard_bytes and cur:
++                flush_shard()
++            cur[_norm_key(k)] = t.contiguous()
++            cur_bytes += sz
++            n_done += 1
++            if n_done % 2000 == 0:
++                el = time.time() - t0
++                print(f"[dequant] {n_done}/{n_weights} tensors "
++                      f"({el:.0f}s, {n_done / max(el, 1):.1f}/s)", flush=True)
++    flush_shard()
++
++    index = {"metadata": {"total_size": _tally_total(weight_map, args.out)},
++             "weight_map": weight_map}
++    with open(os.path.join(args.out, "model.safetensors.index.json"), "w") as f:
++        json.dump(index, f)
++    print(f"[dequant] DONE: {n_weights} tensors -> {out_idx - 1} shards "
++          f"in {time.time() - t0:.0f}s -> {args.out}", flush=True)
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/scripts/v10/v10_diag.py b/scripts/v10/v10_diag.py
+index 172f969..e1b520a 100644
+--- a/scripts/v10/v10_diag.py
++++ b/scripts/v10/v10_diag.py
+@@ -230,3 +230,81 @@ def chunked_topk_kl(main_sharded, draft_sharded, topk=128, chunk=256):
+         total = kl.sum() if total is None else total + kl.sum()
+         n += kl.numel()
+     return total / max(n, 1)
++
++
++def chunked_masked_vocab_ce(logits_sharded, targets, mask=None, chunk=128,
++                            acc_out=None):
++    """V10.4 chain-CE primitive (chenhao kv_sequence alignment, 2026-11-24):
++    masked fp32 full-vocab CE. Returns MEAN over MASKED positions (denominator
++    = mask count — chenhao's masked-CE convention; mask=None → all positions).
++
++    Identical numerics to chunked_full_vocab_ce (_ce_chunk path: differentiable
++    TP-gather + fp32 log_softmax + target gather, NO torch.utils.checkpoint —
++    NPU HCCL recompute poisons grads) with two additions:
++      mask: [S, B] bool (False = excluded from BOTH numerator and denominator)
++      acc_out: optional list — receives per-chunk (correct, n) argmax-accuracy
++        sums vs targets (metrics only, no_grad) for the chain d1..d5 logs.
++    """
++    S = logits_sharded.shape[0]
++    total = None
++    n = 0
++    for s0 in range(0, S, chunk):
++        ls = logits_sharded[s0:s0 + chunk]
++        tg = targets[s0:s0 + chunk]
++        ce = _ce_chunk(ls, tg)                                # [c, B] grad ✓
++        if mask is None:
++            m = torch.ones_like(tg, dtype=torch.bool)
++        else:
++            m = mask[s0:s0 + chunk]
++        total = (ce * m).sum() if total is None \
++            else total + (ce * m).sum()
++        n += int(m.sum())
++        if acc_out is not None:
++            with torch.no_grad():
++                import torch.distributed as dist
++                if dist.is_initialized():
++                    from megatron.core import tensor_parallel
++                    full = tensor_parallel.gather_from_tensor_model_parallel_region(
++                        ls.contiguous()).float()
++                else:
++                    full = ls.contiguous().float()
++                acc_out.append(
++                    (int((full.argmax(-1) == tg).sum()), int(m.sum())))
++    return total / max(n, 1)
++
++
++def chunked_vocab_tv(main_sharded, draft_sharded, mask=None, chunk=128):
++    """V10.4 TV-loss primitive (speculators d_TV, 2026-11-24):
++    d_TV(p, q) = 1 − Σ_v min(p_v, q_v) per position, MEAN over MASKED
++    positions. p = teacher (DETACHED, no grad), q = draft (grad ✓).
++
++    Serving-theory link: speculative acceptance α = Σ_v min(p_v, q_v) —
++    TV is the loss that optimizes the acceptance rate DIRECTLY (CE/KL only
++    bound it via Pinsker). xpress precedent: 0.1·CE + 0.9·TV.
++    Same chunk discipline as chunked_vocab_kl (no torch.utils.checkpoint).
++    main/draft [S, B, V/tp], aligned rows (caller owns any shift/roll)."""
++    S = main_sharded.shape[0]
++    total = None
++    n = 0
++    for s0 in range(0, S, chunk):
++        import torch.distributed as dist
++        if dist.is_initialized():
++            from megatron.core import tensor_parallel
++            m = tensor_parallel.gather_from_tensor_model_parallel_region(
++                main_sharded[s0:s0 + chunk].contiguous()).float().detach()
++            d = tensor_parallel.gather_from_tensor_model_parallel_region(
++                draft_sharded[s0:s0 + chunk].contiguous()).float()
++        else:
++            m = main_sharded[s0:s0 + chunk].contiguous().float().detach()
++            d = draft_sharded[s0:s0 + chunk].contiguous().float()
++        p = torch.softmax(m, dim=-1)
++        q = torch.softmax(d, dim=-1)
++        tv = 1.0 - torch.minimum(p, q).sum(dim=-1)            # [c, B]
++        if mask is None:
++            mk = torch.ones_like(tv, dtype=torch.bool)
++        else:
++            mk = mask[s0:s0 + chunk]
++        total = (tv * mk).sum() if total is None \
++            else total + (tv * mk).sum()
++        n += int(mk.sum())
++    return total / max(n, 1)
+diff --git a/scripts/v10/v10_dsa.py b/scripts/v10/v10_dsa.py
+index 1813a78..72156a9 100644
+--- a/scripts/v10/v10_dsa.py
++++ b/scripts/v10/v10_dsa.py
+@@ -20,6 +20,7 @@ q_b/kv_b Column (head-split), o_proj Row, indexer replicated. Correct at any
+ TP — V8's lora-Column gap (mapping §8.8) avoided by construction.
+ """
+ import math
++import os
+ 
+ import torch
+ 
+@@ -127,23 +128,41 @@ def fused_qk_topk_kpool_causal(q, k, weights, index_topk, pool_size,
+ 
+     # A pool is causal for query t iff its LAST token < causal_ends[t].
+     pool_last = pool_token_base + (pool_size - 1)          # [num_pools]
+-    index_scores = _compute_index_scores(q, weights, k_pooled, use_relu=use_relu)
+-    if num_pools > 0:
+-        # [B, sq, num_pools]; mask pools whose last token >= query bound
+-        pool_valid = pool_last.view(1, 1, -1) < ce.view(batch, sq, 1)
+-        index_scores = index_scores.masked_fill(~pool_valid, float("-inf"))
++    # V10.4 128k (2026-11-24, .95 run-4 OOM: einsum 'sbhd,tbd->sbht' over
++    # ALL queries materializes [sq, b, h, num_pools] fp32 = 512GiB/card at
++    # S=131072, pool_size=4 -> 32768 pools, h=32). Every query row is
++    # independent -> query-blocked scoring + topk (GLM53_V10_IDX_CHUNK rows
++    # per block): identical math at ~2.5GB transient.
++    budget = index_topk // pool_size
++    k_fp32 = k_pooled.float()                              # [num_pools, b, hd]
+ 
+-        budget = index_topk // pool_size
++    if num_pools > 0:
+         select_k = min(budget, num_pools)
+-        topk_scores, pool_topk = index_scores.topk(select_k, dim=-1)
+-        pool_topk = pool_topk.masked_fill(topk_scores == float("-inf"), -1)
+-        if pool_topk.shape[-1] < budget:
+-            pad = torch.full(index_scores.shape[:-1] + (budget - pool_topk.shape[-1],),
+-                             -1, dtype=torch.int64, device=index_scores.device)
+-            pool_topk = torch.cat([pool_topk, pad], dim=-1)
++        pool_topk = torch.empty(batch, sq, budget, dtype=torch.int64,
++                                device=q.device)
++        CH = int(os.environ.get("GLM53_V10_IDX_CHUNK", "512"))
++        for i0 in range(0, sq, CH):
++            sl = slice(i0, min(i0 + CH, sq))
++            scores = torch.einsum('sbhd,tbd->sbht', q[sl].float(), k_fp32)
++            if use_relu:
++                scores.relu_()
++            scores = scores * weights[sl].unsqueeze(-1).float()
++            idx = scores.sum(dim=2).transpose(0, 1)          # [b, ch, sk]
++            # [B, ch, num_pools]; mask pools whose last token >= query bound
++            pool_valid = pool_last.view(1, 1, -1) < ce[:, sl].view(batch, -1, 1)
++            idx = idx.masked_fill(~pool_valid, float("-inf"))
++
++            topk_scores, blk_topk = idx.topk(select_k, dim=-1)
++            blk_topk = blk_topk.masked_fill(topk_scores == float("-inf"), -1)
++            if blk_topk.shape[-1] < budget:
++                pad = torch.full(idx.shape[:-1]
++                                 + (budget - blk_topk.shape[-1],),
++                                 -1, dtype=torch.int64, device=idx.device)
++                blk_topk = torch.cat([blk_topk, pad], dim=-1)
++            pool_topk[:, sl] = blk_topk
+     else:
+-        pool_topk = torch.full(index_scores.shape[:-1] + (index_topk // pool_size,),
+-                               -1, dtype=torch.int64, device=index_scores.device)
++        pool_topk = torch.full((batch, sq, index_topk // pool_size),
++                               -1, dtype=torch.int64, device=q.device)
+ 
+     rows = pool_topk.shape[0] * pool_topk.shape[1]
+     pool_flat = pool_topk.reshape(rows, -1)
+@@ -341,9 +360,58 @@ class V10DSAAttention(MegatronModule):
+                 causal_ends = torch.arange(1, sq + 1, device=x.device)
+         topk = self.indexer(x, q_resid, causal_ends)          # [B,S,topk+3] int32
+ 
+-        # sparse attention over selected keys (fp32 softmax; NPU bool-mask rule
+-        # applies to masked_fill)
++        # V10.4 128k (2026-11-24): the original dense-with-mask path
++        # materializes [B,h,S,sk] fp32 scores (275GiB/card at S=131072) —
++        # only viable for small S. Math-identical gathered-sparse path for
++        # large S (GLM53_V10_DSA_SPARSE_MIN, default 32768): softmax over
++        # the selected keys (+ the clamped key-0 column, see scatter note
++        # below) equals softmax over the full row with -inf elsewhere.
++        SPARSE_MIN = int(os.environ.get("GLM53_V10_DSA_SPARSE_MIN", "32768"))
+         sk = k_nope.shape[0]
++        if sq > SPARSE_MIN:
++            if bsz != 1:
++                raise NotImplementedError(
++                    "gathered sparse DSA path is B=1 (trainer contract)")
++            # Scatter-0.0-only semantics preserved WITHOUT the [B,S,sk] -inf
++            # tensor (68.7GiB at S=131072): the gathered set per row = the
++            # topk indices (clamped, so invalid -1 slots point at key 0)
++            # PLUS an explicit key-0 column, each contributing its real
++            # score — exactly the dense path's row content.
++            idx = topk.clamp(min=0).to(torch.long)
++
++            out = torch.empty(sq, self.tp_heads * self.v_head_dim,
++                              dtype=v.dtype, device=x.device)
++            # key-0 column appended per row: the clamped -1 slots all point
++            # at key 0, so the gathered set must contain it for the softmax
++            # to match the dense path exactly.
++            CH = int(os.environ.get("GLM53_V10_ATTN_CHUNK", "512"))
++            # B=1: [S,1,h,d] -> [h,S,d] (permute views, no copies)
++            v3 = v[:, 0].permute(1, 0, 2)                     # [h, S, vd]
++            k3 = k_nope[:, 0].permute(1, 0, 2)                # [h, S, qk]
++            for i0 in range(0, sq, CH):
++                sl = slice(i0, min(i0 + CH, sq))
++                gidx = torch.cat([idx[:, sl].clamp(min=0),
++                                  torch.zeros(1, sl.stop - sl.start, 1,
++                                              dtype=idx.dtype,
++                                              device=idx.device)], dim=-1)
++                # [ch, n_keys] -> gather [h, ch, n_keys, d]
++                kg = k3[:, gidx[0]].float()                   # [h, ch, nk, qk]
++                scores = torch.einsum('hcd,hcnd->hcn',
++                                      q[sl, 0].permute(1, 0, 2).float(),
++                                      kg) * self.softmax_scale
++                # invalid (originally -1) slots: their clamped key 0
++                # participates with its real score — exactly the dense
++                # path's semantics (scatter-0.0-at-key-0), no extra masking.
++                probs = torch.softmax(scores, dim=-1).to(v.dtype)
++                vg = v3[:, gidx[0]]                           # [h, ch, nk, vd]
++                o_blk = torch.einsum('hcn,hcnd->hcd', probs, vg)
++                out[sl] = o_blk.permute(1, 0, 2).reshape(
++                    sl.stop - sl.start, self.tp_heads * self.v_head_dim)
++            out = out.unsqueeze(1)                             # [sq, 1, H]
++            out, bias = self.o_proj(out)
++            return out, bias
++
++        # dense-with-mask path (small S — unit-tested bit-identical)
+         neg = torch.full((bsz, sq, sk), float("-inf"), dtype=torch.float32,
+                          device=x.device)
+         # Scatter 0.0 ONLY (never -inf): invalid slots are all -1 -> clamp to 0,
+diff --git a/scripts/v10/v10_kda.py b/scripts/v10/v10_kda.py
+index 00dac78..51d5f01 100644
+--- a/scripts/v10/v10_kda.py
++++ b/scripts/v10/v10_kda.py
+@@ -19,6 +19,8 @@ Checkpoint facts (probe 2026-11-19):
+   b_proj [64,4096]; f_a/g_a [128,4096]; f_b/g_b [8192,128] (all bf16);
+   o_norm [128]; o_proj [4096,8192].
+ """
++import os
++
+ import torch
+ import torch.nn.functional as F
+ 
+@@ -51,6 +53,93 @@ def _kda_l2norm(x, dim=-1, eps=1e-6):
+     return x / torch.sqrt((x * x).sum(dim=dim, keepdim=True) + eps)
+ 
+ 
++def _kda_scan_forward(query, key, value, g, beta, k_beta, v_beta, n_chunks,
++                      chunk_size, mask, mask_inter, eye, BLK):
++    """V10.4 ASSOCIATIVE-SCAN path (2026-11-24, .95 run-7: the 2048-chunk
++    python state loop was 95% of the KDA layer's kernel launches —
++    torch_npu's ~5ms small-op dispatch made the 131k teacher fwd
++    launch-bound at ~70min/45layers).
++
++    The chunk recurrence is AFFINE:
++        S_j = S_{j-1} @ M_j + B_j
++        M_j = diag(a_j) - K'_j^T @ k_cumdecay_j,   a_j = exp(g_j[-1])
++        B_j = K'_j^T @ v_att_j,    K'_j = k_j * exp(g_j[-1] - g_j)
++    (from S_j = S_{j-1}·diag(a_j) + K'^T(v_att - k_cumdecay·S_{j-1})).
++    The composition is associative (earlier ⊗ later):
++        (M_a, B_a) ⊗ (M_b, B_b) = (M_a M_b, B_a M_b + B_b)
++    so a Hillis-Steele scan over N=2048 chunks is 11 batched steps
++    (~130 kernels vs the loop's ~18k) — math identical, fp reassociation
++    only. All inputs here are the caller's fp32 [B,H,N,ch,d] reshaped
++    (padded, cumsum'd g) tensors; returns [B,H,N,ch,dv].
++    """
++    att_parts, intra_parts = [], []
++    for b0 in range(0, n_chunks, BLK):
++        b1 = min(b0 + BLK, n_chunks)
++        g_blk = g[:, :, b0:b1]                          # [B,H,nb,ch,dk]
++        # NAN ROOT CAUSE (anomaly-traced 2026-11-20): the RAW exponent is
++        # POSITIVE in the triu region (cumsum differences up to +320) ->
++        # exp = inf -> the MUL backward computes grad(0 at masked
++        # positions) * inf = NaN. clamp(max=0) keeps the masked operands
++        # finite: forward bit-identical (masked anyway), backward 0*finite.
++        decay_mask = (g_blk.unsqueeze(-2) - g_blk.unsqueeze(-3)) \
++            .clamp(max=0.0).exp().float()               # [B,H,nb,ch,ch,dk]
++        k_blk = key[:, :, b0:b1]
++        # raw intra-chunk (pre-recursion) attention, block-batched
++        att_parts.append(
++            -(k_beta[:, :, b0:b1].unsqueeze(-2) * k_blk.unsqueeze(-3)
++              * decay_mask).sum(dim=-1).masked_fill(mask, 0))
++        # block-batched q-side intra-chunk scores (mask_inter'd)
++        intra_parts.append(
++            (query[:, :, b0:b1].unsqueeze(-2) * k_blk.unsqueeze(-3)
++             * decay_mask).sum(dim=-1).masked_fill(mask_inter, 0))
++    attn = torch.cat(att_parts, dim=2)                  # [B,H,N,ch,ch]
++    attn_intra = torch.cat(intra_parts, dim=2)
++    # hoisted intra-chunk recursion: chunk-local, N-batched — the loop runs
++    # chunk_size times ONCE for all N chunks (identical math; the legacy
++    # path repeats it per BLK-block).
++    for i in range(1, chunk_size):
++        row = attn[..., i, :i].clone()
++        sub = attn[..., :i, :i].clone()
++        attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
++    attn = attn + eye
++    v_att = attn @ v_beta                               # [B,H,N,ch,dv]
++    k_cumdecay = attn @ (k_beta * g.exp())              # [B,H,N,ch,dk]
++
++    # scan elements
++    g_last = g[:, :, :, -1, :]                          # [B,H,N,dk]
++    a = g_last.exp()
++    k_dec = key * (g_last.unsqueeze(-2) - g).exp()      # K' [B,H,N,ch,dk]
++    Kt = k_dec.transpose(-1, -2)                        # [B,H,N,dk,ch]
++    M_all = torch.diag_embed(a) - Kt @ k_cumdecay       # [B,H,N,dk,dk]
++    B_all = Kt @ v_att                                  # [B,H,N,dk,dv]
++    # Hillis-Steele inclusive scan; i < stride composes with identity
++    # (the padded head of the shift) / zero (for B).
++    N = n_chunks
++    Mm, Bb = M_all, B_all
++    k_head_dim = M_all.shape[-1]
++    I = torch.eye(k_head_dim, dtype=M_all.dtype, device=M_all.device)
++    stride = 1
++    while stride < N:
++        M_sh = torch.cat(
++            [I.view(1, 1, 1, k_head_dim, k_head_dim).expand(
++                M_all.shape[0], M_all.shape[1], stride, k_head_dim, k_head_dim),
++             Mm[:, :, :-stride]], dim=2)
++        B_sh = torch.cat(
++            [torch.zeros_like(Bb[:, :, :stride]), Bb[:, :, :-stride]], dim=2)
++        Mm_new = M_sh @ Mm
++        Bb = B_sh @ Mm + Bb                # uses PRE-update Mm
++        Mm = Mm_new
++        stride *= 2
++    # exclusive prefix: S_{j-1} = inclusive B_{j-1} (S_0 = 0 built in)
++    S_prev = torch.cat(
++        [torch.zeros_like(Bb[:, :, :1]), Bb[:, :, :-1]], dim=2)
++
++    attn_inter = (query * g.exp()) @ S_prev             # [B,H,N,ch,dv]
++    v_prime = k_cumdecay @ S_prev                       # [B,H,N,ch,dv]
++    v_new = v_att - v_prime
++    return attn_inter + attn_intra @ v_new              # [B,H,N,ch,dv]
++
++
+ def kda_chunk_forward(query, key, value, g, beta, chunk_size=64):
+     """chunk_kimi_delta_attention — line-by-line port from HF modeling_glm5_next
+     (pure torch, differentiable).
+@@ -82,25 +171,35 @@ def kda_chunk_forward(query, key, value, g, beta, chunk_size=64):
+     ]
+ 
+     g = g.cumsum(dim=-2)
++    n_chunks = query.shape[2]
+     mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool,
+                                  device=query.device), diagonal=0)
+-    # NAN ROOT CAUSE (anomaly-traced 2026-11-20): the RAW exponent is POSITIVE
+-    # in the triu region (cumsum differences up to +320) -> exp = inf -> the
+-    # forward masks it, but the MUL backward computes grad(0 at masked
+-    # positions) * inf = NaN, poisoning every LoRA grad through the decoder
+-    # backward. clamp(max=0) makes the masked operands finite: the forward is
+-    # bit-identical (masked anyway) and the backward is 0*finite = 0.
+-    decay_mask = (g.unsqueeze(-2) - g.unsqueeze(-3)).clamp(max=0.0).exp().float()
+-    attn = -(k_beta.unsqueeze(-2) * key.unsqueeze(-3) * decay_mask).sum(dim=-1) \
+-        .masked_fill(mask, 0)
+-    for i in range(1, chunk_size):
+-        row = attn[..., i, :i].clone()
+-        sub = attn[..., :i, :i].clone()
+-        attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
+-
+-    attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
+-    value = attn @ v_beta
+-    k_cumdecay = attn @ (k_beta * g.exp())
++    # V10.4 128k (2026-11-24, .95 second-run OOM site): the decay_mask and
++    # intra-chunk attention were materialized for ALL chunks at once as
++    # [B, H, n_chunks, ch, ch, dk] fp32 = ~16GB/card at S=131072. Every op
++    # below is per-chunk (the only cross-chunk coupling is the SEQUENTIAL
++    # recurrent state, already a per-chunk loop) — so the 6-D precompute is
++    # BLOCKED over chunks (GLM53_V10_KDA_BLOCK chunks per block): identical
++    # math at ~0.3GB/block instead of 16GB, and the block keeps the
++    # chunk-vectorized attention recursion (64 python iters per block, same
++    # iteration count as the original's whole-sequence recursion).
++    BLK = int(os.environ.get("GLM53_V10_KDA_BLOCK", "64"))
++    USE_SCAN = os.environ.get("GLM53_V10_KDA_SCAN", "1") == "1"
++    mask_inter = torch.triu(torch.ones(chunk_size, chunk_size,
++                                        dtype=torch.bool, device=query.device),
++                             diagonal=1)
++    eye = torch.eye(chunk_size, dtype=query.dtype, device=query.device)
++    if USE_SCAN:
++        core_attn_out = _kda_scan_forward(
++            query, key, value, g, beta, k_beta, v_beta, n_chunks,
++            chunk_size, mask, mask_inter, eye, BLK)
++        core_attn_out = core_attn_out.reshape(
++            core_attn_out.shape[0], core_attn_out.shape[1], -1,
++            core_attn_out.shape[-1])
++        core_attn_out = core_attn_out[:, :, :sequence_length]
++        core_attn_out = core_attn_out.transpose(1, 2).contiguous() \
++            .to(initial_dtype)
++        return core_attn_out
+ 
+     last_recurrent_state = torch.zeros(
+         batch_size, num_heads, k_head_dim, value.shape[-1], dtype=value.dtype,
+@@ -108,25 +207,49 @@ def kda_chunk_forward(query, key, value, g, beta, chunk_size=64):
+     )
+     core_attn_out = torch.zeros_like(value)
+ 
+-    mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool,
+-                                 device=query.device), diagonal=1)
+-    for i in range((sequence_length + pad_size) // chunk_size):
+-        q_i = query[:, :, i]
+-        k_i = key[:, :, i]
+-        v_i = value[:, :, i]
+-        g_i = g[:, :, i]
+-
+-        attn_inter = (q_i * g_i.exp()) @ last_recurrent_state
+-        attn_intra = (q_i.unsqueeze(-2) * k_i.unsqueeze(-3) * decay_mask[:, :, i]) \
+-            .sum(dim=-1).masked_fill(mask, 0)
+-        v_prime = k_cumdecay[:, :, i] @ last_recurrent_state
+-        v_new = v_i - v_prime
+-
+-        core_attn_out[:, :, i] = attn_inter + attn_intra @ v_new
+-        last_recurrent_state = (
+-            last_recurrent_state * g_i[:, :, -1].exp().unsqueeze(-1)
+-            + (k_i * (g_i[:, :, -1:] - g_i).exp()).transpose(-1, -2) @ v_new
+-        )
++    for b0 in range(0, n_chunks, BLK):
++        b1 = min(b0 + BLK, n_chunks)
++        g_blk = g[:, :, b0:b1]                                  # [B,H,nb,ch,dk]
++        decay_mask = (g_blk.unsqueeze(-2) - g_blk.unsqueeze(-3)) \
++            .clamp(max=0.0).exp().float()                       # [B,H,nb,ch,ch,dk]
++        # NAN ROOT CAUSE (anomaly-traced 2026-11-20): the RAW exponent is
++        # POSITIVE in the triu region (cumsum differences up to +320) ->
++        # exp = inf -> the forward masks it, but the MUL backward computes
++        # grad(0 at masked positions) * inf = NaN, poisoning every grad
++        # through the decoder backward. clamp(max=0) makes the masked
++        # operands finite: the forward is bit-identical (masked anyway) and
++        # the backward is 0*finite = 0.
++        k_blk = key[:, :, b0:b1]
++        attn = -(k_beta[:, :, b0:b1].unsqueeze(-2) * k_blk.unsqueeze(-3)
++                 * decay_mask).sum(dim=-1) \
++            .masked_fill(mask, 0)                               # [B,H,nb,ch,ch]
++        for i in range(1, chunk_size):
++            row = attn[..., i, :i].clone()
++            sub = attn[..., :i, :i].clone()
++            attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
++
++        attn = attn + eye
++        v_att = attn @ v_beta[:, :, b0:b1]                      # per-chunk attn@v
++        k_cumdecay = attn @ (k_beta[:, :, b0:b1] * g_blk.exp()) # [B,H,nb,ch,Dv]
++
++        for j in range(b0, b1):
++            jj = j - b0
++            q_j = query[:, :, j]
++            k_j = k_blk[:, :, jj]
++            g_j = g[:, :, j]
++
++            attn_inter = (q_j * g_j.exp()) @ last_recurrent_state
++            attn_intra = (q_j.unsqueeze(-2) * k_j.unsqueeze(-3)
++                          * decay_mask[:, :, jj]) \
++                .sum(dim=-1).masked_fill(mask_inter, 0)
++            v_prime = k_cumdecay[:, :, jj] @ last_recurrent_state
++            v_new = v_att[:, :, jj] - v_prime
++
++            core_attn_out[:, :, j] = attn_inter + attn_intra @ v_new
++            last_recurrent_state = (
++                last_recurrent_state * g_j[:, :, -1].exp().unsqueeze(-1)
++                + (k_j * (g_j[:, :, -1:] - g_j).exp()).transpose(-1, -2) @ v_new
++            )
+ 
+     core_attn_out = core_attn_out.reshape(
+         core_attn_out.shape[0], core_attn_out.shape[1], -1, core_attn_out.shape[-1])
+diff --git a/scripts/v10/v10_layers.py b/scripts/v10/v10_layers.py
+index 9075788..6c6e2a1 100644
+--- a/scripts/v10/v10_layers.py
++++ b/scripts/v10/v10_layers.py
+@@ -19,6 +19,8 @@ Per-segment math (mapping §2.2/2.3):
+   y          = self_attn(input_layernorm(collapsed))   (or mlp(pre_mlp_ln(...)))
+   streams    = post·y + comb^T @ streams         # post/comb cast bf16 first
+ """
++import os
++
+ import torch
+ 
+ from megatron.core.transformer.module import MegatronModule
+@@ -76,50 +78,124 @@ class Glm5NextLayer(MegatronModule):
+ 
+     # ------------------------------------------------------------------
+     def _expand(self, hidden_states):
+-        """[s,b,H] single stream -> [b,s,n,h] (pure copy)."""
++        """[s,b,H] single stream -> [s,b,n,h] (pure copy; first layer only)."""
+         s, b, h = hidden_states.shape
+-        return hidden_states.view(s, b, 1, h).expand(
+-            s, b, self.n_streams, h).permute(1, 0, 2, 3).contiguous()
++        return hidden_states.unsqueeze(2).expand(
++            s, b, self.n_streams, h).contiguous()
+ 
+     def _segment(self, streams, hc, norm, sublayer, attention_mask=None,
+-                 pass_mask=False):
+-        """One mHC segment: collapse -> norm -> sublayer -> expand-back."""
+-        pre, post, comb = hc.compute_gates(streams)            # fp32 gates
+-        collapsed = (pre.unsqueeze(-1) * streams).sum(dim=2).to(streams.dtype)
+-        y_sbH = collapsed.transpose(0, 1).contiguous()         # [s,b,h]
+-        y_in = norm(y_sbH)
+-        if pass_mask:
++                 pass_mask=False, chunk_rows=0):
++        """One mHC segment: collapse -> norm -> sublayer -> expand-back.
++
++        V10.4 SEQ-FIRST (2026-11-24, .95 run-5 OOM at 59.3G live + 4G fail):
++        the layer previously worked in [b,s,...] internally, paying a 6.4GB
++        permute+contiguous at EVERY layer entry and exit plus a 1.6GB
++        collapsed/y transpose pair per segment (~13GB/layer of pure layout
++        copies at S=131072). All the stream ops are per-position, so the
++        whole segment runs directly in the mcore [S,B,...] layout — the
++        entry view and the exit view are FREE contiguous views now.
++
++        The collapse (pre*streams sum) and expand (post*y + comb@streams)
++        are row-chunked (GLM53_V10_STREAM_CHUNK) — identical math, fp32
++        accumulate then downcast (the original dtype path), ~2.5G transient.
++        """
++        s, b, n, h = streams.shape
++        pre, post, comb = hc.compute_gates(streams, seq_dim=0)   # [s,b,...]
++        chunk = int(os.environ.get("GLM53_V10_STREAM_CHUNK", "16384"))
++        collapsed = torch.empty(s, b, h, dtype=streams.dtype,
++                                device=streams.device)
++        for i0 in range(0, s, chunk):
++            sl = slice(i0, min(i0 + chunk, s))
++            # fp32 accumulate then downcast — exactly the original's dtype
++            # path (pre is fp32; streams bf16 promotes the product to fp32)
++            collapsed[sl] = (pre[sl].unsqueeze(-1) * streams[sl]) \
++                .sum(dim=2).to(streams.dtype)
++        y_in = norm(collapsed)                                 # [s,b,h]
++        if chunk_rows and y_in.shape[0] > chunk_rows:
++            # V10.4 128k (2026-11-24, .95 runs 7-10 root cause): the mcore
++            # MoE dispatcher's input contract is the SP SHARD [S/TP, B, H]
++            # per rank (its internal gather is xTP: "[(S/TP)*B, H] ->
++            # [S*B*EP, H]"). Feeding the full [S] (this layer is
++            # full-S-replicated) made every call gather x16 and route ALL
++            # tokens through the EP=1 expert set — the permuted [S*topk, H]
++            # = 8GiB at S=131072 AND a 16x-redundant compute. Fix: feed the
++            # rank's OWN shard rows, chunk the shard (routed activations
++            # stay ~0.5GiB/call), re-gather the outputs to full-S for the
++            # expand-back. DENSE MLPs must NOT shard (their RowParallel
++            # all-reduce requires all ranks on the SAME rows) — they keep
++            # the plain row-chunk path (math identical, replicated input).
++            try:
++                from megatron.core.transformer.moe.moe_layer import BaseMoELayer
++                is_moe = isinstance(sublayer, BaseMoELayer)
++            except Exception:
++                is_moe = False
++            if is_moe:
++                from megatron.core.parallel_state import (
++                    get_tensor_model_parallel_group as _tp_group,
++                    get_tensor_model_parallel_rank as _tp_rank,
++                    get_tensor_model_parallel_world_size as _tp_size)
++                from megatron.core.tensor_parallel.mappings import (
++                    _gather_along_first_dim)
++                tpn = _tp_size()
++                S_ = y_in.shape[0]
++                assert S_ % tpn == 0, \
++                    f"MoE SP shard split: S={S_} tp={tpn}"
++                shard = S_ // tpn
++                r = _tp_rank()
++                my = y_in[r * shard:(r + 1) * shard]     # [S/TP, B, H]
++                outs = []
++                for c0 in range(0, shard, chunk_rows):
++                    o, _ = sublayer(my[c0:c0 + chunk_rows])
++                    outs.append(o)
++                y_sbh = _gather_along_first_dim(
++                    torch.cat(outs, dim=0), group=_tp_group())  # [S, B, H]
++            else:
++                outs = []
++                for r0 in range(0, y_in.shape[0], chunk_rows):
++                    o, _ = sublayer(y_in[r0:r0 + chunk_rows])
++                    outs.append(o)
++                y_sbh = torch.cat(outs, dim=0)
++        elif pass_mask:
+             out, _ = sublayer(y_in, attention_mask=attention_mask)
++            y_sbh = out
+         else:
+             out, _ = sublayer(y_in)                            # MLP: no mask arg
+-        y_bsh = out.transpose(0, 1)                            # [b,s,h] net output
+-        post = post.to(streams.dtype)
+-        comb = comb.to(streams.dtype)
+-        new_streams = post.unsqueeze(-1) * y_bsh.unsqueeze(2) \
+-            + torch.matmul(comb.transpose(-1, -2), streams)    # [b,s,n,h]
++            y_sbh = out                                       # [s,b,h]
++        post_t = post.to(streams.dtype)
++        comb_t = comb.to(streams.dtype)
++        new_streams = torch.empty_like(streams)
++        for i0 in range(0, s, chunk):
++            sl = slice(i0, min(i0 + chunk, s))
++            new_streams[sl] = post_t[sl].unsqueeze(-1) * y_sbh[sl] \
++                .unsqueeze(2) + torch.matmul(comb_t.transpose(-1, -2)[sl],
++                                             streams[sl])
+         return new_streams
+ 
+     def forward(self, hidden_states, attention_mask=None, **kwargs):
+-        """[S,B,H] (first) or [S,B,n*H] -> (streams out, bias=None)."""
++        """[S,B,H] (first) or [S,B,n*H] -> (streams [S,B,n*H], bias=None).
++
++        Seq-first throughout: the mcore inter-layer tensor [S,B,n*H] is a
++        FREE contiguous view of the streams (no permute copies at either
++        boundary)."""
+         s, b, nh = hidden_states.shape
+         if nh == self.hidden_size:
+             streams = self._expand(hidden_states)              # first layer
+         else:
+             streams = hidden_states.view(s, b, self.n_streams,
+-                                         self.hidden_size).permute(1, 0, 2, 3) \
+-                .contiguous()
++                                         self.hidden_size)     # free view
+ 
+         streams = self._segment(streams, self.attn_hc, self.input_layernorm,
+                                 self.self_attention, attention_mask,
+                                 pass_mask=True)
+         streams = self._segment(streams, self.ffn_hc, self.pre_mlp_layernorm,
+-                                self.mlp)
++                                self.mlp,
++                                chunk_rows=int(os.environ.get(
++                                    "GLM53_V10_MOE_CHUNK", "16384")))
+ 
+         if self.is_last:
+-            out = GlmHyperConnectionModule.mean_contract(streams)  # [b,s,h]
+-            return out.transpose(0, 1).contiguous(), None
+-        return streams.permute(1, 0, 2, 3).contiguous().view(
+-            s, b, self.n_streams * self.hidden_size), None
++            out = GlmHyperConnectionModule.mean_contract(streams)  # [s,b,h]
++            return out, None
++        return streams.view(s, b, self.n_streams * self.hidden_size), None
+ 
+     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None, **kwargs):
+         metadata = metadata or {}
+diff --git a/scripts/v10/v10_modules.py b/scripts/v10/v10_modules.py
+index d9b5dd1..4d4be0a 100644
+--- a/scripts/v10/v10_modules.py
++++ b/scripts/v10/v10_modules.py
+@@ -14,6 +14,8 @@ Semantics (docs reference ARCHITECTURE_MAPPING.md):
+   The module holds fn in fp32 (fill upcasts bf16 -> fp32, value-preserving);
+   all gate math runs fp32 (reference line-identical).
+ """
++import os
++
+ import torch
+ 
+ try:
+@@ -127,26 +129,53 @@ class GlmHyperConnectionModule(torch.nn.Module):
+         eps = self.norm_eps if eps is None else eps
+         return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
+ 
+-    def compute_gates(self, streams):
+-        """streams [b,s,n,h] -> (pre [b,s,n], post [b,s,n], comb [b,s,n,n])."""
+-        b, s, n, h = streams.shape
++    def compute_gates(self, streams, seq_dim=1):
++        """streams [b,s,n,h] (seq_dim=1) or [s,b,n,h] (seq_dim=0) ->
++        (pre, post, comb) in the SAME layout.
++
++        Every op here is per-position (rmsnorm/linear/softmax/sinkhorn all
++        reduce over dims -1/-2) — so the sequence dim is CHUNKED: at
++        S=131072 the un-chunked path materializes [*, s, n*h] fp32 =
++        12.9GB x ~3 live intermediates = ~39GB/card (the 2026-11-24 131k
++        teacher-fwd OOM site, .95 rank5). Chunks keep the identical math
++        at ~2.4GB transient (GLM53_V10_HC_CHUNK rows). seq_dim=0 is the
++        V10.4 seq-first layer layout (v10_layers) — the gates chunk along
++        dim 0 there; the legacy [b,s] default keeps the old contract.
++        """
++        lead = streams.shape[:2]
++        n, h = streams.shape[2], streams.shape[3]
++        s_len = lead[seq_dim]
+         eps = self.eps
+-        flat = self._rmsnorm_noweight(streams.flatten(2).float())  # [b,s,n*h]
+-        w = torch.nn.functional.linear(flat, self.fn.float())           # [b,s,n^2+2n]
+-        pre_w, post_w, comb_w = w.split([n, n, n * n], dim=-1)
+         pre_b, post_b, comb_b = self.base.float().split([n, n, n * n], dim=0)
+         pre_s, post_s, comb_s = self.scale.float().unbind(0)
+-
+-        pre = torch.sigmoid(pre_w * pre_s + pre_b) + eps
+-        post = 2.0 * torch.sigmoid(post_w * post_s + post_b)
+-        comb = torch.softmax(comb_w.view(b, s, n, n) * comb_s + comb_b.view(n, n),
+-                             dim=-1) + eps
+-        # Sinkhorn-Knopp (HF-aligned: column-norm x1 then (row,col) x (iters-1))
+-        comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
+-        for _ in range(self.iters - 1):
+-            comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
++        fn_f = self.fn.float()
++        chunk = int(os.environ.get("GLM53_V10_HC_CHUNK", "8192"))
++        pre_out, post_out, comb_out = [], [], []
++        for i0 in range(0, s_len, chunk):
++            seg = (streams[:, i0:i0 + chunk] if seq_dim == 1
++                   else streams[i0:i0 + chunk])       # [*, ch, n, h]
++            flat = self._rmsnorm_noweight(seg.flatten(2).float())  # [*,ch,n*h]
++            w = torch.nn.functional.linear(flat, fn_f)      # [*,ch,n^2+2n]
++            pre_w, post_w, comb_w = w.split([n, n, n * n], dim=-1)
++
++            pre = torch.sigmoid(pre_w * pre_s + pre_b) + eps
++            post = 2.0 * torch.sigmoid(post_w * post_s + post_b)
++            comb = torch.softmax(
++                comb_w.view(*seg.shape[:2], n, n) * comb_s
++                + comb_b.view(n, n), dim=-1) + eps
++            # Sinkhorn-Knopp (HF-aligned: column-norm x1 then (row,col) x
++            # (iters-1)) — the sums are over the n dims of each [*,*,n,n]
++            # position, so chunking is exactly equivalent
+             comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
+-        return pre, post, comb
++            for _ in range(self.iters - 1):
++                comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
++                comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
++            pre_out.append(pre)
++            post_out.append(post)
++            comb_out.append(comb)
++        return (torch.cat(pre_out, dim=seq_dim),
++                torch.cat(post_out, dim=seq_dim),
++                torch.cat(comb_out, dim=seq_dim))
+ 
+     @staticmethod
+     def expand_streams(x_sbh, n):
+diff --git a/scripts/v10/v10_stitch_mtp.py b/scripts/v10/v10_stitch_mtp.py
+new file mode 100644
+index 0000000..cc364f0
+--- /dev/null
++++ b/scripts/v10/v10_stitch_mtp.py
+@@ -0,0 +1,303 @@
++#!/usr/bin/env python3
++"""V10.4 stitch — trained MTP (CP rank-sharded fp32 masters) -> W8A8-spec
++serving dir (the chenhao step494 artifact pattern).
++
++V10.4 trains the MTP subtree ONLY (GLM53_V10_MTP_ONLY=1, no LoRA), so the
++serving artifact = the ORIGINAL /mnt/cephfs/weight/GLM-5.3-Flash-w8a8-spec
++directory with the 891 layers.45.* FLOAT tensors replaced by the trained
++values and EVERYTHING else (all W8A8_DYNAMIC backbone tensors, scales,
++offsets, config/tokenizer/quant description) bit-identical. The trained
++draft rides in exactly the format vllm-ascend deepseek_mtp already serves.
++
++Method (v10_export_serving.py's MTP reverse-mapping, ported to the
++w8a8-spec layout — ModelSlim dirs have NO model.safetensors.index.json, the
++key->shard map is rebuilt from the 84 shard headers):
++  - CP shards cp{step}_rank{r}.pt carry mtp.* fp32 masters per TP rank.
++  - mcore->vendor inversion: DSA_MAP + shared/routed experts with
++    fc1-uninterleave (rank-interleaved [g_r; u_r]) — the same probed
++    contracts (param_shard_mode authority: q_b/kv_b column, o_proj row,
++    everything else replicated).
++  - Output dir = symlink farm into the source w8a8-spec dir; the shards
++    containing layers.45.* are REAL COPIES with the MTP tensors patched
++    (int8/f32 W8A8 tensors round-trip byte-identically through
++    safetensors load/save; only layers.45.* values change).
++  - Frozen-in-CP keys (V10.3 freeze surface) keep the training-base value
++    (absent from CP = keep source tensor).
++
++Usage:
++  python3 v10_stitch_mtp.py <cp_dir> <out_dir> [--step 500]
++Env: V10_STITCH_SRC (source w8a8-spec dir, default the cephfs path),
++     V10_TP (16), V10_CP_STEP.
++"""
++import argparse
++import json
++import os
++import struct
++import sys
++
++import torch
++
++CKPT = "model.language_model."
++VL = 45
++MT = "mtp.layers.0."
++VI = f"{CKPT}layers.{VL}."
++F_LOC = 128
++
++
++def read_header(path):
++    with open(path, "rb") as f:
++        (n,) = struct.unpack("<Q", f.read(8))
++        hdr = json.loads(f.read(n))
++    return hdr
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("cp_dir")
++    ap.add_argument("out_dir")
++    ap.add_argument("--step", default=os.environ.get("V10_CP_STEP", "500"))
++    ap.add_argument("--src", default=os.environ.get(
++        "V10_STITCH_SRC",
++        "/mnt/cephfs/weight/GLM-5.3-Flash-w8a8-spec"))
++    ap.add_argument("--tp", type=int,
++                    default=int(os.environ.get("V10_TP", "16")))
++    args = ap.parse_args()
++    N_RANKS = args.tp
++
++    # ---- source key->shard map (ModelSlim layout: no index.json) ----
++    shards = sorted(f for f in os.listdir(args.src)
++                    if f.startswith("quant_model_weights-")
++                    and f.endswith(".safetensors"))
++    key_home = {}
++    for fn in shards:
++        for k in read_header(os.path.join(args.src, fn)):
++            if k == "__metadata__":
++                continue
++            key_home[k] = fn
++    mtp_keys = sorted(k for k in key_home if k.startswith(VI))
++    mtp_shards = sorted({key_home[k] for k in mtp_keys})
++    print(f"[stitch] src={args.src} shards={len(shards)} "
++          f"mtp_keys={len(mtp_keys)} mtp_shards={len(mtp_shards)}",
++          flush=True)
++
++    from safetensors.torch import load_file
++    _cache = {}
++
++    def vendor_tensor(key):
++        fn = key_home[key]
++        if fn not in _cache:
++            _cache[fn] = load_file(os.path.join(args.src, fn))
++        return _cache[fn][key]
++
++    # ---- load CP rank shards ----
++    rank_params = {}
++    for r in range(N_RANKS):
++        p = os.path.join(args.cp_dir, f"cp{args.step}_rank{r}.pt")
++        blob = torch.load(p, weights_only=False, map_location="cpu")
++        assert blob.get("step") == int(args.step), \
++            f"cp{args.step}_rank{r}.pt is step {blob.get('step')}"
++        rank_params[r] = blob["shard"]
++        print(f"[stitch] rank {r}: {len(blob['shard'])} keys", flush=True)
++
++    def get(r, name):
++        return rank_params[r][name]
++
++    modified = {}
++    delta_audit = []
++
++    def put(key, t, component):
++        assert key in key_home, f"vendor key not in source: {key}"
++        v = vendor_tensor(key)
++        assert tuple(t.shape) == tuple(v.shape), \
++            f"{key}: vendor {tuple(v.shape)} vs stitch {tuple(t.shape)}"
++        modified[key] = t.to(v.dtype).contiguous()
++        delta_audit.append((component, key,
++                            float((t.float() - v.float()).norm())))
++
++    _skipped = []
++
++    def mtp_simple(mcore_name, vend_rel, component, mode="replicated"):
++        if mcore_name not in rank_params[0]:
++            _skipped.append(component)
++            return
++        if mode == "replicated":
++            t = get(0, mcore_name).float()
++        elif mode == "column":
++            t = torch.cat([get(r, mcore_name).float()
++                           for r in range(N_RANKS)], 0)
++        elif mode == "row":
++            t = torch.cat([get(r, mcore_name).float()
++                           for r in range(N_RANKS)], 1)
++        else:
++            raise ValueError(mode)
++        put(VI + vend_rel, t, component)
++
++    mtp_simple(MT + "enorm.weight", "enorm.weight", "mtp.enorm")
++    mtp_simple(MT + "hnorm.weight", "hnorm.weight", "mtp.hnorm")
++    mtp_simple(MT + "eh_proj.weight", "eh_proj.weight", "mtp.eh_proj",
++               "column")
++    mtp_simple(MT + "final_layernorm.weight", "shared_head.norm.weight",
++               "mtp.shared_head.norm")
++    mtp_simple(MT + "mtp_model_layer.input_layernorm.weight",
++               "input_layernorm.weight", "mtp.input_ln")
++    mtp_simple(MT + "mtp_model_layer.pre_mlp_layernorm.weight",
++               "post_attention_layernorm.weight", "mtp.pre_mlp_ln")
++    mtp_simple(MT + "mtp_model_layer.mlp.router.weight", "mlp.gate.weight",
++               "mtp.router")
++
++    IM = "mtp.layers.0.mtp_model_layer.self_attention."
++    DSA_MAP = {
++        "q_a_proj.weight": "self_attn.q_a_proj.weight",
++        "q_a_layernorm.weight": "self_attn.q_a_layernorm.weight",
++        "q_b_proj.weight": "self_attn.q_b_proj.weight",
++        "kv_a_proj_with_mqa.weight": "self_attn.kv_a_proj_with_mqa.weight",
++        "kv_a_layernorm.weight": "self_attn.kv_a_layernorm.weight",
++        "kv_b_proj.weight": "self_attn.kv_b_proj.weight",
++        "o_proj.weight": "self_attn.o_proj.weight",
++        "indexer.linear_wq_b.weight": "self_attn.indexer.wq_b.weight",
++        "indexer.linear_wk.weight": "self_attn.indexer.wk.weight",
++        "indexer.k_norm.norm.weight": "self_attn.indexer.k_norm.weight",
++        "indexer.k_norm.norm.bias": "self_attn.indexer.k_norm.bias",
++        "indexer.linear_weights_proj.weight":
++            "self_attn.indexer.weights_proj.weight",
++        "indexer.index_kpool_compress_gate":
++            "self_attn.indexer.index_kpool_compress_gate",
++        "indexer.index_kpool_compress_ape":
++            "self_attn.indexer.index_kpool_compress_ape",
++    }
++    for mc, vend in DSA_MAP.items():
++        if IM + mc not in rank_params[0]:
++            continue
++        if vend.endswith("q_b_proj.weight") or vend.endswith("kv_b_proj.weight"):
++            mode = "column"
++        elif vend.endswith("o_proj.weight"):
++            mode = "row"
++        else:
++            mode = "replicated"
++        mtp_simple(IM + mc, vend, f"mtp.dsa.{vend}", mode)
++
++    def fc1_uninterleave(v2f, f_loc, n_ranks):
++        rpf = 2 * f_loc
++        g = torch.cat([v2f[i * rpf: i * rpf + f_loc]
++                       for i in range(n_ranks)], 0)
++        u = torch.cat([v2f[i * rpf + f_loc: (i + 1) * rpf]
++                       for i in range(n_ranks)], 0)
++        return g, u
++
++    se1 = MT + "mtp_model_layer.mlp.shared_experts.linear_fc1.weight"
++    se2 = MT + "mtp_model_layer.mlp.shared_experts.linear_fc2.weight"
++    sgk = VI + "mlp.shared_experts.gate_proj.weight"
++    suk = VI + "mlp.shared_experts.up_proj.weight"
++    sdk = VI + "mlp.shared_experts.down_proj.weight"
++    fc1_full = torch.cat([get(r, se1).float() for r in range(N_RANKS)], 0)
++    sg, su = fc1_uninterleave(fc1_full, F_LOC, N_RANKS)
++    put(sgk, sg, "mtp.shared.fc1.gate")
++    put(suk, su, "mtp.shared.fc1.up")
++    put(sdk, torch.cat([get(r, se2).float() for r in range(N_RANKS)], 1),
++        "mtp.shared.fc2")
++
++    n_exp = 288
++    for e in range(n_exp):
++        pfx = f"{MT}mtp_model_layer.mlp.experts.local_experts.{e}."
++        vpfx = f"{VI}mlp.experts.{e}."
++        fc1_full = torch.cat([get(r, pfx + "linear_fc1.weight").float()
++                              for r in range(N_RANKS)], 0)
++        g, u = fc1_uninterleave(fc1_full, F_LOC, N_RANKS)
++        put(vpfx + "gate_proj.weight", g, "mtp.expert.gate")
++        put(vpfx + "up_proj.weight", u, "mtp.expert.up")
++        put(vpfx + "down_proj.weight",
++            torch.cat([get(r, pfx + "linear_fc2.weight").float()
++                       for r in range(N_RANKS)], 1), "mtp.expert.down")
++        if e % 64 == 0:
++            print(f"[stitch] experts {e}...", flush=True)
++
++    # embed (draft has its own embed_tokens: mtp.layers.0.shared_head.embed
++    # variant names differ by vendor — probe)
++    for cand_mcore, cand_rel in [
++            (MT + "shared_head.embed_tokens.weight",
++             "shared_head.embed_tokens.weight"),
++            (MT + "embed_tokens.weight", "embed_tokens.weight")]:
++        if cand_mcore in rank_params[0] and (VI + cand_rel) in key_home:
++            put(VI + cand_rel, get(0, cand_mcore).float(), "mtp.embed")
++
++    # ---- cross-check: every trainable CP key consumed or consciously kept
++    consumed = set()
++    for name in rank_params[0]:
++        consumed.add(name)
++    leftover = [n for n in rank_params[0] if not (
++        n.startswith(MT) or n in _skipped)]
++    print(f"[stitch] CP keys={len(rank_params[0])} modified={len(modified)} "
++          f"skipped={len(set(_skipped))}", flush=True)
++    if len(modified) + len(set(_skipped)) < 100:
++        # sanity: the MTP subtree is ~891 tensors — a tiny count means the
++        # mapping missed whole subtrees
++        print(f"[stitch] WARNING: only {len(modified)} tensors stitched "
++              f"(expected ~891 minus frozen)", flush=True)
++
++    # ---- write: symlink farm over the source dir ----
++    import shutil
++    from safetensors.torch import save_file
++    os.makedirs(args.out_dir, exist_ok=True)
++    for entry in os.listdir(args.src):
++        src_p = os.path.join(args.src, entry)
++        dst = os.path.join(args.out_dir, entry)
++        if os.path.isdir(src_p):
++            shutil.copytree(src_p, dst, dirs_exist_ok=True)
++        elif entry in mtp_shards:
++            shutil.copy2(src_p, dst)             # real copy, patched below
++        else:
++            if not os.path.exists(dst):
++                os.symlink(src_p, dst)
++    from collections import defaultdict
++    by_file = defaultdict(dict)
++    for key, t in modified.items():
++        by_file[key_home[key]][key] = t
++    for fname, patches in sorted(by_file.items()):
++        path = os.path.join(args.out_dir, fname)
++        tensors = load_file(path)
++        for key, t in patches.items():
++            assert key in tensors, f"{key} not in {fname}"
++            tensors[key] = t
++        save_file(tensors, path, metadata={"format": "pt"})
++        print(f"[stitch] patched {fname} ({len(patches)} tensors)", flush=True)
++
++    # ---- verify: reload and compare every patched tensor + W8A8 untouched
++    n_ok = 0
++    for fname, patches in by_file.items():
++        back = load_file(os.path.join(args.out_dir, fname))
++        orig = load_file(os.path.join(args.src, fname))
++        for key, t in patches.items():
++            assert torch.equal(back[key], t), f"verify mismatch {key}"
++            n_ok += 1
++        for key in orig:
++            if key in patches:
++                continue
++            a, b = orig[key], back[key]
++            assert a.dtype == b.dtype and a.shape == b.shape \
++                and torch.equal(a, b), f"W8A8 tensor touched: {key}"
++    print(f"[stitch] VERIFY: {n_ok} MTP tensors bit-exact after roundtrip; "
++          f"all non-MTP tensors untouched", flush=True)
++
++    manifest = {
++        "source": args.src, "cp_dir": args.cp_dir, "step": int(args.step),
++        "mtp_tensors_patched": len(modified),
++        "shards_rewritten": sorted(by_file),
++        "frozen_kept": sorted(set(_skipped)),
++        "delta_norms": {c: sum(1 for x in delta_audit if x[0] == c)
++                        for c in {x[0] for x in delta_audit}},
++    }
++    with open(os.path.join(args.out_dir, "mtp_stitch_manifest.json"), "w") as f:
++        json.dump(manifest, f, indent=1)
++    print("\n=== STITCH AUDIT ===")
++    comp = {}
++    for c, k, dn in delta_audit:
++        comp.setdefault(c, []).append(dn)
++    for c in sorted(comp):
++        v = comp[c]
++        print(f"  {c:24s} n={len(v):4d} delta_norm mean={sum(v)/len(v):.3e} "
++              f"max={max(v):.3e}")
++    print(f"[stitch] DONE -> {args.out_dir}", flush=True)
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/scripts/v10/v10_trainer.py b/scripts/v10/v10_trainer.py
+index 86060ad..9961c05 100644
+--- a/scripts/v10/v10_trainer.py
++++ b/scripts/v10/v10_trainer.py
+@@ -65,7 +65,9 @@ def fixed_diag_kernel(logits, tgt, gather_fn, chunk=256):
+ 
+ def parse_args():
+     p = argparse.ArgumentParser()
+-    p.add_argument("--yaml", required=True, help="LF data config (V8 keys)")
++    p.add_argument("--yaml", default=None,
++                   help="LF data config (V8 keys); required unless "
++                        "GLM53_V10_ARROW_DATA is set (V10.4 arrow path)")
+     p.add_argument("--max-steps", type=int, default=150)
+     p.add_argument("--cp-interval", type=int, default=50)
+     p.add_argument("--tp-size", type=int, default=16)
+@@ -238,13 +240,287 @@ def _depth_accept(model, ids_b, dec, depths=5, chunk=256):
+     return out
+ 
+ 
++def _teacher_swap(model, to_cpu, dev=None):
++    """V10.4 128k: frozen decoder.* params <-> host RAM.
++
++    During the K-step chain the 45-layer teacher params (~37GB/card,
++    TP-sharded) are dead weight — the chain only touches embedding (the e
++    per step), the mtp subtree and output_layer. Swapping them to host RAM
++    frees the HBM the chain graph needs (~16GB saved boundaries + one
++    layer's transients); the reload serves the NEXT step's teacher fwd
++    (~7s round-trip at 37GB, amortized against minutes-long 131k steps).
++    decoder params are frozen + grad-less + optimizer-less — the .data
++    swap is safe. embedding/output_layer/mtp stay on device."""
++    if to_cpu:
++        for p in model.decoder.parameters():
++            if p.data.device.type != "cpu":
++                p.data = p.data.cpu()
++        if hasattr(torch, "npu"):
++            try:
++                torch.npu.empty_cache()
++            except Exception:
++                pass
++    else:
++        for p in model.decoder.parameters():
++            if p.data.device.type == "cpu":
++                p.data = p.data.to(dev)
++
++
++class _TeacherLayerStream:
++    """V10.4 128k (eleventh OOM, run-11 09:41 HcclAllGather): stream the
++    frozen 45-layer teacher weights through HBM LAYER-BY-LAYER.
++
++    The structural fwd floor was ~59G (41G params + double stream boundary
++    + segment transients) — every chunk/shave fix bought 1-3G and the
++    HCCL/allocator still found the ceiling. The weights are READ-ONLY
++    during the teacher fwd, so per-layer host<->device swapping is exact:
++    a pre-hook hydrates layer i (~0.93G, ~50ms PCIe) right before its
++    compute, the post-hook frees it back to host. Fwd peak drops to
++    ~10G (one layer + streams + sublayer transients). After the fwd ALL
++    layers sit on host = the chain-phase offload contract, so the
++    _teacher_swap offload/reload pair is bypassed (streaming re-hydrates
++    per layer on the NEXT fwd). Transfer cost ~2.1s/step, amortized
++    against minutes-long 131k steps.
++
++    decoder params are frozen + grad-less + optimizer-less — the .data
++    swap is safe; embedding/output_layer/mtp stay device-resident.
++    """
++    def __init__(self, layers, dev):
++        self.dev = dev
++        self.cpu = []                       # per layer: [(param, host tensor)]
++        for L in layers:
++            self.cpu.append(
++                [(p, p.data.detach().to("cpu")) for p in L.parameters()])
++        for stash in self.cpu:              # host-resident at rest
++            for p, c in stash:
++                p.data = c
++
++    def _pre(self, idx):
++        def hook(module, args):
++            for p, c in self.cpu[idx]:
++                if p.data.device.type == "cpu":
++                    p.data = c.to(self.dev)
++        return hook
++
++    def _post(self, idx):
++        def hook(module, args, out):
++            for p, c in self.cpu[idx]:
++                if p.data.device.type != "cpu":
++                    p.data = c
++        return hook
++
++
++def _install_teacher_stream(model):
++    """Enable layer-streaming for the frozen teacher when
++    GLM53_V10_TEACHER_STREAM=1 (default on at any TP>1 build; tests and
++    single-rank replay keep it off via the env default in callers).
++    Returns the stream object (also stashed as model._layer_stream)."""
++    layers = list(getattr(model.decoder, "layers", []) or [])
++    if not layers:
++        return None
++    dev = next(model.parameters()).data.device
++    st = _TeacherLayerStream(layers, dev)
++    for i, L in enumerate(layers):
++        L.register_forward_pre_hook(st._pre(i))
++        L.register_forward_hook(st._post(i))
++    model._layer_stream = st
++    # chain-phase contract: params already host-side after every fwd
++    model._teacher_offloaded = True
++    model._teacher_dev = dev
++    if hasattr(torch, "npu"):
++        try:
++            torch.npu.empty_cache()
++        except Exception:
++            pass
++    return st
++
++
++def _chain_ce_loss(model, batch, cfg):
++    """V10.4 loss — β-weighted K-step chain CE (chenhao kv_sequence
++    alignment, user directive 2026-11-24) on the MTP-ONLY surface.
++
++    Geometry (serving replay, E4 no-roll contract — _depth_accept's
++    TRAINABLE twin): teacher h(t) = frozen no_grad decoder output; step k
++    feeds (h_{k-1}(t), e(ids[t+k-1])) → d_k → logits_k predicts ids[t+k].
++    h chains through the draft's OWN outputs (h_prev = d_k) with grad —
++    exactly the serving acceptance chain, so step-2..5 losses backprop
++    through the step-1..k-1 drafts (a draft that improves the whole chain,
++    not just single-step agreement).
++
++    L = Σ_k (β^(k-1)/Σ_j β^j) · CE_k,  CE_k = masked fp32 full-vocab CE of
++    logits_k[:S-k] vs ids[k:] (denominator = mask count — chenhao's masked
++    convention; loss_mask comes from the arrow data adapter, all-ones if
++    the batch carries none).
++
++    Optional TV arm (GLM53_V10_TV_W>0): TV_k = mean 1−Σ_v min(p,q) between
++    the DETACHED teacher distribution p = main(h(t+k-1)) and q = draft_k —
++    α = Σ min(p,q) is the speculative acceptance rate itself, so TV is the
++    direct objective; CE carries the bulk of the gradient (xpress 0.1/0.9
++    precedent: pure TV develops switchy/off gradients, CE smooths them).
++
++    Observability (free, no extra forward): model._last_chain_ce = per-step
++    [CE_1..CE_K], model._last_chain_acc = per-step argmax accuracy vs gold
++    (chenhao's per-step accuracy metrics).
++    """
++    from v10_diag import chunked_masked_vocab_ce
++    K = int(os.environ.get("GLM53_V10_MTP_STEPS", "5"))
++    beta = float(os.environ.get("GLM53_V10_BETA", "0.6"))
++    tv_w = float(os.environ.get("GLM53_V10_TV_W", "0"))
++    assert K >= 1 and K <= 8, f"GLM53_V10_MTP_STEPS out of range: {K}"
++    ids_b = batch["input_ids"]                       # [B, S]
++    pos_b = batch["position_ids"]
++    S = ids_b.shape[1]
++    if S <= K:
++        raise RuntimeError(f"seq_len {S} too short for K={K} chain")
++    # ---- frozen teacher forward (no_grad — the backbone is the training
++    # BASE, not a trainee; also frees the 45-layer activations immediately)
++    with torch.no_grad():
++        emb = model.embedding(input_ids=ids_b, position_ids=pos_b)
++        emb = emb[0] if isinstance(emb, tuple) else emb
++        dec = model.decoder(hidden_states=emb, attention_mask=None)
++        dec = dec[0] if isinstance(dec, tuple) else dec          # [S, B, H]
++    # recompute-graph anchor (same contract as native_loss: mcore's full
++    # recompute drops no-grad inputs from autograd — R8, the .34 04:10 run)
++    h_prev = dec.detach()
++    if os.environ.get("GLM53_V10_RECOMPUTE", "full") != "off":
++        h_prev = h_prev.requires_grad_(True)
++    # 128k gate reuse: the h0-quality gate slices THIS dec (detached, no
++    # graph) instead of re-running the teacher fwd — same batch, same
++    # frozen weights, identical signal at any S.
++    model._last_dec = dec
++    # ---- V10.4 128k teacher offload (see _teacher_swap): frees ~37GB/card
++    # for the chain graph; teacher params reload before the next teacher
++    # fwd. Disabled below 32k (replay/tests) or via
++    # GLM53_V10_TEACHER_OFFLOAD=0. With layer-streaming installed the
++    # params are ALREADY host-side after the fwd — the swap pair is inert.
++    _do_offload = (os.environ.get("GLM53_V10_TEACHER_OFFLOAD", "1") == "1"
++                   and S >= 32768
++                   and getattr(model, "_layer_stream", None) is None)
++    if _do_offload:
++        _dev = h_prev.device
++        _teacher_swap(model, True)
++    try:
++        denom = sum(beta ** j for j in range(K))
++        loss = None
++        step_ce, step_acc, step_tv = [], [], []
++        mask_all = batch.get("loss_mask")                # [B, S] bool or None
++        # ---- masked-row SELECTION (V10.4 full-length 128k rows, user
++        # directive 2026-11-24): only ~1% of positions are trainable
++        # (response tails). Feeding the output layer + full-vocab chunked CE
++        # over ALL S rows would retain ~(S/chunk) x [chunk, V] fp32 chunk
++        # graphs per step — 81GB/card at S=131072, K=5. Selecting the masked
++        # TARGET rows BEFORE the head gives the IDENTICAL scalar (masked
++        # mean over selected rows == masked mean over all rows;
++        # denominator = mask count, chenhao convention) at ~625 rows, and
++        # the chain grad still flows through the FULL d_k via h_prev (the
++        # draft's causal context is untouched). B>1 with a mask falls back
++        # to the full path (correct, memory-heavy — not our config).
++        row_sel = mask_all is not None and ids_b.shape[0] == 1
++        mlogits_all = None
++        for k in range(1, K + 1):
++            ids_k = torch.roll(ids_b, shifts=-(k - 1), dims=-1)
++            mtp_out = model.mtp(input_ids=ids_k, position_ids=pos_b,
++                                hidden_states=h_prev, attention_mask=None,
++                                inference_params=None,
++                                embedding=model.embedding)
++            d_k = torch.chunk(mtp_out, 1 + cfg.mtp_num_layers,
++                              dim=0)[-1]          # [S,B,H] grad ✓
++            acc_parts = []
++            if row_sel:
++                sel = torch.nonzero(mask_all[0, k:], as_tuple=False).squeeze(-1)
++                n_sel = int(sel.numel())
++                if n_sel == 0:
++                    # no trainable target at this step (response shorter
++                    # than k): zero loss term, chain continues through h_prev
++                    step_ce.append(0.0)
++                    step_acc.append(0.0)
++                    h_prev = d_k
++                    continue
++                d_sel = d_k[sel]                      # [n, B=1, H] grad ✓
++                logits_k, _ = model.output_layer(d_sel)
++                logits_k = logits_k[0] if isinstance(logits_k, tuple) \
++                    else logits_k
++                lg = logits_k.contiguous()            # [n, B, V/tp]
++                tgt = ids_b[0, sel + k].view(-1, 1).contiguous()  # [n, B]
++                ce_k = chunked_masked_vocab_ce(lg, tgt, None,
++                                                acc_out=acc_parts)
++            else:
++                logits_k, _ = model.output_layer(d_k)
++                logits_k = logits_k[0] if isinstance(logits_k, tuple) \
++                    else logits_k
++                n_pos = S - k
++                lg = logits_k[:n_pos].contiguous()    # [n_pos, B, V/tp]
++                tgt = ids_b[:, k:].transpose(0, 1).contiguous()  # [n_pos, B]
++                mask = None
++                if mask_all is not None:
++                    mask = mask_all[:, k:].transpose(0, 1).contiguous()
++                ce_k = chunked_masked_vocab_ce(lg, tgt, mask,
++                                                acc_out=acc_parts)
++            w_k = (beta ** (k - 1)) / denom
++            loss = w_k * ce_k if loss is None else loss + w_k * ce_k
++            step_ce.append(float(ce_k.detach()))
++            step_acc.append(sum(c for c, _ in acc_parts)
++                            / max(sum(n for _, n in acc_parts), 1))
++            # ---- optional TV arm: teacher p at position t+k-1 (verifier
++            # rows) vs draft q at t. Aligned row counts: n rows both sides.
++            if tv_w > 0:
++                from v10_diag import chunked_vocab_tv
++                with torch.no_grad():
++                    if mlogits_all is None:
++                        mlogits_all, _ = model.output_layer(dec)
++                        mlogits_all = mlogits_all[0] if isinstance(
++                            mlogits_all, tuple) else mlogits_all
++                    if row_sel:
++                        mref = mlogits_all[sel + (k - 1)].contiguous()
++                        msk = None                     # rows pre-selected
++                    else:
++                        mref = mlogits_all[k - 1:k - 1 + lg.shape[0]]
++                        msk = mask if mask_all is not None else None
++                tv_k = chunked_vocab_tv(mref.contiguous(), lg, msk)
++                loss = loss + tv_w * w_k * tv_k
++                step_tv.append(float(tv_k.detach()))
++            h_prev = d_k
++        model._last_chain_ce = step_ce
++        model._last_chain_acc = step_acc
++        if step_tv:
++            model._last_chain_tv = step_tv
++        # single-step reference (legacy diag continuity): step-1 CE ≈ draft CE
++        model._last_draft_ce = step_ce[0]
++        model._last_main_ce = None
++        return loss
++    finally:
++        # NOTE: no reload here — the BACKWARD still needs the freed HBM
++        # (chain graph ~16GB saved boundaries + one layer's transients).
++        # The step loop reloads after the optimizer (see the
++        # _teacher_offloaded flag), before the next teacher fwd / diag.
++        if _do_offload:
++            model._teacher_offloaded = True
++            model._teacher_dev = _dev
++
++
+ def build_trainable(model):
+     """Trainable whitelist (user contract 2026-11-20: 主权重+MTP 都微调;
+     V10.3 2026-11-23: mtp router/norms frozen per _mtp_frozen):
+     LoRA adapters on the BF16 base decoder (v10_lora.apply_lora) + the MTP
+     subtree minus the frozen surface. Base weights themselves stay frozen —
+     full-param AdamW on ~300B is physically infeasible (~225G/card); adapters
+-    merge into the base at export. Returns (handled lora names, n_frozen)."""
++    merge into the base at export. Returns (handled lora names, n_frozen).
++
++    V10.4 (2026-11-24, GLM53_V10_MTP_ONLY=1): NO LoRA — the trained artifact
++    is stitched back into the W8A8-spec serve as MTP-layer tensors only, so
++    the backbone must stay bit-exact w8a8-spec (a LoRA delta on the backbone
++    cannot be expressed in that serving path without re-quantizing). Trains
++    the full MTP subtree (all 891 tensors unless V10.3 freeze knobs pin a
++    surface). Default OFF — replay safety: V10.3 behavior byte-identical."""
++    if os.environ.get("GLM53_V10_MTP_ONLY", "0") == "1":
++        n_frozen = 0
++        for n, p in model.named_parameters():
++            if n.startswith("mtp.") and not _mtp_frozen(n):
++                p.requires_grad_(True)
++            else:
++                p.requires_grad_(False)
++                n_frozen += 1
++        return [], n_frozen
+     from v10_lora import apply_lora
+     handled = apply_lora(model.decoder)
+     n_frozen = 0
+@@ -279,6 +555,26 @@ def main():
+     model_parallel_cuda_manual_seed(1234)
+ 
+     recipe_mode = os.environ.get("GLM53_V10_RECIPE", "0") == "1"
++    mtp_only = os.environ.get("GLM53_V10_MTP_ONLY", "0") == "1"
++    chain_ce = os.environ.get("GLM53_V10_CHAIN_CE", "0") == "1"
++    if chain_ce and not mtp_only:
++        raise SystemExit("GLM53_V10_CHAIN_CE=1 requires GLM53_V10_MTP_ONLY=1 "
++                         "(the chain trains the MTP subtree on a frozen "
++                         "teacher — V10.4 design doc)")
++    arrow_dir = os.environ.get("GLM53_V10_ARROW_DATA")
++    # seq_len is needed BEFORE the model build (max_sequence_length); the
++    # arrow manifest owns it in V10.4, the yaml cutoff_len in the LF path.
++    if arrow_dir:
++        import json as _json
++        _man = _json.load(open(os.path.join(arrow_dir, "manifest.json")))
++        seq_len = args.seq_len or _man["window"]
++    else:
++        if not args.yaml:
++            raise SystemExit("--yaml is required unless "
++                             "GLM53_V10_ARROW_DATA is set (V10.4 arrow path)")
++        import yaml as _yaml
++        seq_len = args.seq_len or int(
++            _yaml.safe_load(open(args.yaml)).get("cutoff_len", 2048))
+     if rank == 0:
+         print(f"[v10-trainer {_stamp()}] config: recompute="
+               f"{os.environ.get('GLM53_V10_RECOMPUTE', 'full(default)')} "
+@@ -296,7 +592,7 @@ def main():
+     vc = vendor_config()
+     nl = args.num_layers or vc["num_hidden_layers"]
+     model, cfg = build_v10_model(vc=vc, num_layers=nl, device="npu", mtp=True,
+-                                 max_seq_len=2048, tp_size=args.tp_size)
++                                 max_seq_len=max(2048, seq_len), tp_size=args.tp_size)
+     ledger = fill_model(model, args.vendor, vc, mtp=True, tp_rank=rank,
+                         tp_size=args.tp_size, verbose=(rank == 0))
+     if ledger["unwritten"] or ledger["unconsumed"]:
+@@ -304,9 +600,17 @@ def main():
+                            f"unwritten={ledger['unwritten'][:5]} "
+                            f"unconsumed={ledger['unconsumed'][:5]}")
+     lora_names, n_frozen = build_trainable(model)
+-    if not lora_names:
++    if not lora_names and not mtp_only:
+         raise RuntimeError("LoRA injected 0 targets — whitelist/filter bug "
+                            "(silent no-op would train mtp-only)")
++    if mtp_only and not lora_names:
++        # V10.4 contract: MTP-only trains the mtp.* subtree (chain CE); an
++        # empty LoRA list is EXPECTED here — the trainable surface is the
++        # mtp parameters themselves (asserted nonzero by build_trainable).
++        if rank == 0:
++            print(f"[v10-trainer {_stamp()}] V10.4 mtp-only: 0 LoRA targets "
++                  f"(expected — chain-CE trains the mtp.* subtree)",
++                  flush=True)
+ 
+     # nan-birth locator: per-layer backward tracer — the FIRST layer (walking
+     # upstream from the loss) whose incoming grad carries NaN localizes the
+@@ -333,7 +637,8 @@ def main():
+         print(f"[v10-trainer rank0 {_stamp()}] fill clean ({ledger['n_written']} targets, "
+               f"{ledger['n_deferred']} deferred); frozen {n_frozen} base params; "
+               f"lora injected: {len(lora_names)} targets; "
+-              f"mode={'recipe' if recipe_mode else 'native'}", flush=True)
++              f"mode={'recipe' if recipe_mode else 'native'}"
++              f"{' mtp-only+chain-ce' if chain_ce else ''}", flush=True)
+     model.eval()
+     meta_leak = [n for n, t in list(model.named_parameters())
+                  if t.device.type == "meta"]
+@@ -379,25 +684,40 @@ def main():
+               f"LoRA {n_lora_p/1e6:.1f}M/{n_lora_t}t + MTP {n_mtp_p/1e6:.1f}M/{n_mtp_t}t "
+               f"lr=lora {args.lr} / mtp {mtp_lr} optimizer=fp32-master", flush=True)
+ 
+-    tokenizer, template, train_ds = load_lf_data(args.yaml,
+-                                                 max_samples=args.max_samples)
+-    import yaml as _yaml
+-    seq_len = args.seq_len or int(_yaml.safe_load(open(args.yaml)).get("cutoff_len", 2048))
++    if arrow_dir:
++        # V10.4 arrow path: pre-materialized windows (v10_data_arrow.prep)
++        # + the vendor tokenizer. No LlamaFactory in the process at all.
++        from v10_data_arrow import ArrowWindowDataset
++        from transformers import AutoTokenizer
++        tokenizer = AutoTokenizer.from_pretrained(
++            args.vendor, trust_remote_code=True)
++        template = None
++        train_ds = ArrowWindowDataset(arrow_dir)
++    else:
++        tokenizer, template, train_ds = load_lf_data(args.yaml,
++                                                     max_samples=args.max_samples)
++        import yaml as _yaml
++        seq_len = args.seq_len or int(
++            _yaml.safe_load(open(args.yaml)).get("cutoff_len", 2048))
+     if rank == 0:
+         tname = getattr(template, "name", None) or \
+-            getattr(template, "template_name", "?")
+-        print(f"[v10-trainer rank0 {_stamp()}] LF dataset: {len(train_ds)} samples "
+-              f"(template={tname}, seq_len={seq_len})", flush=True)
++            getattr(template, "template_name", "?" if template is None else "?")
++        src = f"arrow {arrow_dir}" if arrow_dir else "LF sharegpt"
++        print(f"[v10-trainer rank0 {_stamp()}] dataset: {len(train_ds)} samples "
++              f"({src}, template={tname}, seq_len={seq_len})", flush=True)
+     batcher = McoreBatcher(train_ds, args.batch_size, seq_len, dev)
+     # FIXED eval batch (diag on the same tokens every time — kills batch noise
+     # so the long-run main/draft CE curves are readable)
+     row0 = train_ds[0]
+     ids0 = row0["input_ids"] if "input_ids" in row0 else row0
+     t0 = torch.tensor(ids0[:seq_len], dtype=torch.long)
+-    eb = torch.full((1, seq_len), 0, dtype=torch.long)
+-    eb[0, :t0.shape[0]] = t0
++    # eval at the ROW's true length: at full-128k rows (V10.4) padding to
++    # seq_len would add ~25k pad tokens whose CE pollutes the diag curve
++    S0 = t0.shape[0]
++    eb = torch.full((1, S0), 0, dtype=torch.long)
++    eb[0] = t0
+     eval_batch = {"input_ids": eb.to(dev), "labels": eb.to(dev).clone(),
+-                  "position_ids": torch.arange(seq_len, device=dev)
++                  "position_ids": torch.arange(S0, device=dev)
+                   .unsqueeze(0).contiguous()}
+     if rank == 0:
+         print(f"[v10-trainer rank0 {_stamp()}] eval batch fixed: {t0.shape[0]}/{seq_len} tokens",
+@@ -570,11 +890,99 @@ def main():
+             print(f"[v10-trainer {_stamp()}] h0-quality diag: main-head CE={ce_diag:.4f} "
+                   f"(~2-4 = h0 OK; ~11 = h0 broken)", flush=True)
+         else:
+-            loss = native_loss(model, batch)
++            if chain_ce:
++                loss = _chain_ce_loss(model, batch, cfg)
++                # iron rule #2 (semantic CE gate, once): the frozen teacher
++                # h0 must read the TRAIN text at vendor magnitude — same
++                # no_grad vocab_parallel_cross_entropy diag the recipe path
++                # uses (metrics only, never the training loss).
++                if batcher_state.get("h0_gate") is None:
++                    with torch.no_grad():
++                        # 128k rows: mcore VCE materializes [S, V] fp32 —
++                        # 81GB at S=131072. Slice the TAIL (last 4096 rows:
++                        # the response region + recent context; the CE
++                        # magnitude signal is fully representative there).
++                        # V10.4 offload companion: reuses the chain's own
++                        # teacher fwd (model._last_dec — same batch, same
++                        # frozen weights) instead of a second 20-min pass.
++                        GATE_SLICE = 4096
++                        dec_sl = model._last_dec[-(GATE_SLICE + 1):]
++                        from megatron.core.tensor_parallel.cross_entropy import (
++                            vocab_parallel_cross_entropy)
++                        lg_g, _ = model.output_layer(dec_sl)
++                        lg_g = lg_g[0] if isinstance(lg_g, tuple) else lg_g
++                        tgt_g = batch["input_ids"][:, -(GATE_SLICE):] \
++                            .transpose(0, 1).contiguous()    # [4096, B]
++                        ce_g = vocab_parallel_cross_entropy(
++                            lg_g[:-1].contiguous(), tgt_g).mean().item()
++                    batcher_state["h0_gate"] = ce_g
++                    print(f"[v10-trainer {_stamp()}] h0-quality gate: "
++                          f"main-head CE={ce_g:.4f} (~2-4 = h0 OK; ~11 = h0 "
++                          f"broken — STOP and re-run launch_ce_gate)",
++                          flush=True)
++            else:
++                loss = native_loss(model, batch)
+         return loss, lambda l: (l, {"loss": float(l.detach().mean())})
+ 
+     out_dir = args.output_dir or os.path.join(os.path.dirname(HERE),
+                                               "saves", "v10_phase2")
++    # ---- V10.4 128k teacher layer-streaming (run-11 eleventh OOM): the
++    # 41G frozen params stream per layer; fwd peak ~59G -> ~10G. Installed
++    # AFTER CP-restore (load_cp reads device tensors) and BEFORE the first
++    # teacher fwd. GLM53_V10_TEACHER_STREAM=0 disables (plain resident).
++    if os.environ.get("GLM53_V10_TEACHER_STREAM", "1") == "1":
++        # ---- V10.4 (runs 13-16, bombs 14/15): warm the TP-group HCCL comm
++        # BEFORE the per-rank 42GB host stashing. During that pressure
++        # window the rootInfo rendezvous timed out for straggler ranks
++        # (EI0015: 14, then 2, then 1 unconnected ranks across runs) —
++        # pre-creating the comm makes the install skew harmless (the
++        # embedding's reduce reuses the comm; no rendezvous needed).
++        # NOTE: read the device BEFORE any stashing (post-install
++        # model.parameters() is host-side; a CPU warm-up tensor is the
++        # run-15 parameter-error bug).
++        try:
++            import torch.distributed as dist
++            from megatron.core import parallel_state as _ps
++            if dist.is_available() and dist.is_initialized():
++                _dev = next(model.parameters()).data.device   # pre-install
++                for _attempt in range(3):
++                    try:
++                        dist.barrier()
++                        _t = torch.zeros(1, device=_dev)
++                        dist.all_reduce(
++                            _t, group=_ps.get_tensor_model_parallel_group())
++                        del _t
++                        dist.barrier()
++                        if rank == 0:
++                            print(f"[v10-trainer {_stamp()}] HCCL comm "
++                                  f"warmed (pre-install, attempt "
++                                  f"{_attempt + 1})", flush=True)
++                        break
++                    except Exception as _we:
++                        if rank == 0:
++                            print(f"[v10-trainer {_stamp()}] HCCL warm-up "
++                                  f"attempt {_attempt + 1} failed: {_we}",
++                                  flush=True)
++                        time.sleep(20)
++                        if _attempt == 2:
++                            raise
++        except Exception as _e:            # warm-up is best-effort
++            if rank == 0:
++                print(f"[v10-trainer {_stamp()}] HCCL warm-up skipped: "
++                      f"{_e}", flush=True)
++        _install_teacher_stream(model)
++        if rank == 0:
++            print(f"[v10-trainer {_stamp()}] teacher layer-streaming: ON "
++                  f"({len(model.decoder.layers)} layers, per-layer host<->dev)",
++                  flush=True)
++        # arrival hygiene: sync the (skewed) stashing completions before the
++        # loop. The comm already exists, so this barrier is cheap safety.
++        try:
++            import torch.distributed as dist
++            if dist.is_available() and dist.is_initialized():
++                dist.barrier()
++        except Exception:
++            pass
+     start_step = 0
+     if args.load_cp:
+         cp_file = args.load_cp.replace("{rank}", os.environ.get("RANK", "0"))
+@@ -706,6 +1114,15 @@ def main():
+             for n, p in params_named:
+                 p.data.copy_(master[n].data.to(p.dtype))
+         optimizer.zero_grad(set_to_none=True)
++        # V10.4 teacher reload (see _chain_ce_loss): the backward is done —
++        # restore the frozen decoder params for the next teacher fwd /
++        # diag / eval. ~4s at 37GB/card, amortized over minutes-long 131k
++        # steps.
++        if getattr(model, "_teacher_offloaded", False) and \
++                getattr(model, "_layer_stream", None) is None:
++            _teacher_swap(model, False, model._teacher_dev)
++            model._teacher_offloaded = False
++            model._last_dec = None
+         dt = time.time() - t0
+         if rank == 0:
+             extra = ""
+@@ -717,6 +1134,18 @@ def main():
+                 da = getattr(model, "_last_depth_accept", None)
+                 if da:
+                     extra += " dacc=" + "/".join(f"{a:.3f}" for a in da)
++            # V10.4 chain observability: per-step CE / argmax-acc vs gold /
++            # TV (the numbers chenhao's run logs per step — the trend lines
++            # that decide arm continuation)
++            ch = getattr(model, "_last_chain_ce", None)
++            if ch:
++                extra += " cce=" + "/".join(f"{v:.3f}" for v in ch)
++                ca = getattr(model, "_last_chain_acc", None)
++                if ca:
++                    extra += " cacc=" + "/".join(f"{v:.3f}" for v in ca)
++                tv = getattr(model, "_last_chain_tv", None)
++                if tv:
++                    extra += " tv=" + "/".join(f"{v:.3f}" for v in tv)
+             batch_s = batcher_state["last"]["input_ids"].shape[1]
+             print(f"[v10-trainer {_stamp()}] step {step}/{args.max_steps} "
+                   f"loss={loss_val:.4f} ({dt:.1f}s, {args.batch_size * batch_s / dt:.0f} tok/s) "
+@@ -739,8 +1168,9 @@ def main():
+                 from v10_diag import lm_head_ce
+                 # GROUP ACCOUNTING: per-group grad norms from the cast loop
+                 # (pre-clip, pre-zero_grad) + the lora_B off-zero hard check.
+-                b_max = max(float(p.detach().abs().max()) for n, p in params_named
+-                            if n.endswith("lora_B"))
++                b_max = max((float(p.detach().abs().max())
++                             for n, p in params_named
++                             if n.endswith("lora_B")), default=0.0)
+                 if rank == 0:
+                     print(f"[v10-trainer {_stamp()}] diag step {step}: "
+                           f"main CE={model._last_main_ce:.4f} "

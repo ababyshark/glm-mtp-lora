@@ -83,6 +83,83 @@ def _patch_mtp_checkpoint_padding_mask():
     cls._checkpointed_forward = fixed
 
 
+def patch_mtp_moe_sp_shard(model):
+    """V10.4 bomb 17 (run-18, 2026-11-24): 128GiB MoE permute OOM in the MTP
+    chain path. The MTP block runs FULL-S (V10DSAAttention.o_proj all-reduces
+    — the V10 stack is full-S-replicated by design), but mcore's
+    MoEAllGatherTokenDispatcher input contract is the SP SHARD [S/TP, B, H]
+    per rank (its internal gather is xTP). Fed the full [S] it gathers x16
+    and permutes [16*S*topk, H] = 128GiB at S=131072 -> instant OOM (22.67GiB
+    free). The teacher path survives because _segment slices the rank's shard
+    before every MoE call (v10_layers.py); the vendor MTP TransformerLayer
+    has no such guard. run-17's "stable chain phase" never reached this site
+    (killed minutes before the first permute).
+
+    Fix (instance-level — the teacher's own MoE instances are NOT touched):
+    wrap every MoE under model.mtp — slice the rank's [S/TP] shard, feed it
+    in GLM53_V10_MOE_CHUNK row chunks (routed transients ~0.5GiB/call, same
+    as the teacher), gather the outputs back to full-S.
+
+    Gradient-safe: the MoE boundary ops are row-wise, and the upstream
+    ColumnParallel backwards all-reduce the zero-padded per-rank input
+    grads into the full grad (the same algebra that makes mcore's native
+    SP flow correct). Backward recompute re-runs the wrap (deterministic).
+
+    Gate GLM53_V10_MTP_MOE_SP=0 disables. Guard `shard > chunk_rows` keeps
+    small-S calls (unit tests, teacher chunk calls S<=2048) pass-through."""
+    import os
+    import torch
+
+    if os.environ.get("GLM53_V10_MTP_MOE_SP", "1") != "1":
+        return 0
+    try:
+        from megatron.core.transformer.moe.moe_layer import BaseMoELayer
+    except Exception:
+        return 0
+    from megatron.core.parallel_state import (
+        get_tensor_model_parallel_group as _tp_group,
+        get_tensor_model_parallel_rank as _tp_rank,
+        get_tensor_model_parallel_world_size as _tp_size)
+    from megatron.core.tensor_parallel.mappings import (
+        _gather_along_first_dim)
+
+    chunk_rows = int(os.environ.get("GLM53_V10_MOE_CHUNK", "2048"))
+    mtp = getattr(model, "mtp", None)
+    if mtp is None:
+        return 0
+    n = 0
+    for m in mtp.modules():
+        if isinstance(m, BaseMoELayer) and not getattr(m, "_v10_moe_sp", False):
+            orig = m.forward
+
+            def sp_forward(hidden_states, *args, _orig=orig, **kwargs):
+                S_ = hidden_states.shape[0]
+                tpn = _tp_size()
+                shard = S_ // tpn
+                if S_ >= tpn and S_ % tpn == 0 and shard > chunk_rows:
+                    r = _tp_rank()
+                    my = hidden_states[r * shard:(r + 1) * shard]
+                    outs, bias, as_tuple = [], None, False
+                    for c0 in range(0, shard, chunk_rows):
+                        o = _orig(my[c0:c0 + chunk_rows], *args, **kwargs)
+                        if isinstance(o, tuple):
+                            as_tuple = True
+                            bias = o[1]
+                            o = o[0]
+                        outs.append(o)
+                    o_full = _gather_along_first_dim(
+                        torch.cat(outs, dim=0), group=_tp_group())
+                    # mirror the original return structure exactly — mcore's
+                    # _forward_mlp unpacks (output, bias) tuples
+                    return (o_full, bias) if as_tuple else o_full
+                return _orig(hidden_states, *args, **kwargs)
+
+            m._v10_moe_sp = True
+            m.forward = sp_forward
+            n += 1
+    return n
+
+
 def _mtp_inner_spec(moe):
     """Standard-residual inner layer: DSA attn + MoE (checkpoint layers.45 has
     input_layernorm/post_attention_layernorm, NO hc_* keys)."""
@@ -115,7 +192,12 @@ def build_mtp_block_spec(num_experts=288):
     moe = get_moe_module_spec(use_te=False, num_experts=num_experts,
                               moe_grouped_gemm=False)
     from v10_grouped_experts import V10GroupedExperts, grouped_enabled
-    if grouped_enabled():
+    from v10_grouped_mm import V10GroupedExpertsMM, mm_enabled
+    if mm_enabled():
+        # V11 fused-op experts (ledger #22's real fix) — frozen experts
+        # under MTP-LoRA only (dw not implemented on the fused path).
+        moe.keywords["submodules"].experts = V10GroupedExpertsMM
+    elif grouped_enabled():
         # the MTP draft layer is MoE too — same pad+bmm swap (mtp.experts
         # is full-param trainable per the freeze contract)
         moe.keywords["submodules"].experts = V10GroupedExperts

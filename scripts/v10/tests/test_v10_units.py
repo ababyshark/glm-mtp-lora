@@ -31,6 +31,115 @@ torch.manual_seed(7)
 # ---------------------------------------------------------------------------
 # KDA
 # ---------------------------------------------------------------------------
+def test_kda_scan_matches_legacy_loop():
+    """V10.4 associative-scan path vs the sequential state loop (the oracle).
+    S=70 -> N=2 chunks (non-power-of-2 exercises the identity-padded
+    Hillis-Steele shift); chunk_size=8 -> N=9 (odd, stride 1..8)."""
+    import os
+    B, S, H, Dk, Dv = 2, 70, 3, 16, 16
+    q = torch.randn(B, S, H, Dk)
+    k = torch.randn(B, S, H, Dk)
+    v = torch.randn(B, S, H, Dv)
+    g = -torch.rand(B, S, H, Dk) * 5.0
+    beta = torch.rand(B, S, H)
+
+    old = os.environ.get("GLM53_V10_KDA_SCAN")
+    try:
+        os.environ["GLM53_V10_KDA_SCAN"] = "0"
+        out_loop = kda_chunk_forward(q, k, v, g, beta, chunk_size=8)
+        os.environ["GLM53_V10_KDA_SCAN"] = "1"
+        out_scan = kda_chunk_forward(q, k, v, g, beta, chunk_size=8)
+    finally:
+        if old is None:
+            os.environ.pop("GLM53_V10_KDA_SCAN", None)
+        else:
+            os.environ["GLM53_V10_KDA_SCAN"] = old
+    rel = (out_scan.float() - out_loop.float()).abs().max() / \
+        out_loop.float().abs().max().clamp_min(1e-6)
+    assert rel < 1e-3, f"scan vs loop rel={rel:.3e}"
+
+
+def test_teacher_layer_stream_mechanics():
+    """V10.4 teacher layer-streaming (eleventh OOM fix): install on a
+    decoder.layers duck-type; the init host-swaps every layer param to its
+    stashed host tensor; the pre/post hook pair round-trips without
+    touching outputs; the offload-contract flags are set. CPU identity —
+    the device round-trip is _teacher_swap's proven .data mechanism."""
+    import v10_trainer as tr
+    from test_v10_build import _make_cfg, _seed_params, _tiny_layer_spec
+    from v10_layers import Glm5NextLayer
+
+    # cpu_env-equivalent patch (the fixture lives in test_v10_build; mcore
+    # hardcodes torch.cuda.current_device in the KDA/router init paths and
+    # the RowParallel fc2 reduce needs an initialized TP group)
+    import torch.distributed as dist
+    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+    os.environ.setdefault("MASTER_PORT", "29691")
+    if not dist.is_initialized():
+        dist.init_process_group(backend="gloo", init_method="env://",
+                                world_size=1, rank=0)
+    from megatron.core import parallel_state
+    if not parallel_state.model_parallel_is_initialized():
+        parallel_state.initialize_model_parallel()
+    _orig_cd = torch.cuda.current_device
+    torch.cuda.current_device = lambda: "cpu"
+    try:
+        cfg = _make_cfg()
+        n, S, B = cfg.glm_mhc_streams, 6, 1
+        layers = [
+            Glm5NextLayer(cfg, _tiny_layer_spec(), layer_number=1,
+                          is_first=True, is_last=False),
+            Glm5NextLayer(cfg, _tiny_layer_spec(), layer_number=2,
+                          is_first=False, is_last=True),
+        ]
+        for L in layers:
+            _seed_params(L)
+        x = torch.randn(S, B, cfg.hidden_size, dtype=torch.bfloat16)
+        h1 = layers[0](x)[0]
+        ref = layers[1](h1)[0].clone()
+    finally:
+        torch.cuda.current_device = _orig_cd
+
+    class _Dec:
+        pass
+
+    class _Model:
+        def __init__(self):
+            self.decoder = _Dec()
+            self.decoder.layers = layers
+
+        def parameters(self):
+            for L in self.decoder.layers:
+                yield from L.parameters()
+
+    m = _Model()
+    st = tr._install_teacher_stream(m)
+    assert st is not None, "install must find decoder.layers"
+    assert len(st.cpu) == 2
+    # init host-swap: every layer param's .data shares the stashed host
+    # storage (.data = c wraps, not copies — data_ptr equality)
+    assert all(p.data.data_ptr() == c.data_ptr()
+               for stash in st.cpu for p, c in stash)
+    # the offload contract (the chain phase / step loop gating)
+    assert m._teacher_offloaded is True
+    assert m._layer_stream is st
+    # hook round-trip: a fwd through the streamed stack is unchanged and
+    # leaves every param host-resident
+    pre0, post0 = st._pre(0), st._post(0)
+    pre0(layers[0], None)
+    h1s = layers[0](x)[0]
+    post0(layers[0], None, None)
+    pre1, post1 = st._pre(1), st._post(1)
+    pre1(layers[1], None)
+    outs = layers[1](h1s)[0]
+    post1(layers[1], None, None)
+    assert torch.allclose(outs.float(), ref.float(), rtol=1e-4, atol=1e-5), \
+        "streamed stack must match the pre-install reference"
+    assert all(p.data.device.type == "cpu"
+               for L in layers for p in L.parameters()), \
+        "post-fwd every streamed layer param must sit host-side"
+
+
 def test_kda_chunk_matches_recurrent_golden():
     """chunk (Householder) vs naive recurrent delta rule — fp32 tol 1e-4.
     S=70 (non-multiple of 64) exercises the padding path."""

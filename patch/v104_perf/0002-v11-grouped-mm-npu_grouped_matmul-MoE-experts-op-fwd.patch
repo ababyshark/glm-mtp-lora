@@ -1,0 +1,603 @@
+From ec84989f09672011ce02284e8e6b07b912293d41 Mon Sep 17 00:00:00 2001
+From: EDY <edy@glm-work.local>
+Date: Fri, 27 Nov 2026 16:06:46 +0800
+Subject: [PATCH 02/10] =?UTF-8?q?v11=20grouped-mm:=20npu=5Fgrouped=5Fmatmu?=
+ =?UTF-8?q?l=20MoE=20experts=20=E2=80=94=20op=20fwd=20+=20custom=20dx=20bw?=
+ =?UTF-8?q?d=20(ledger=20#22=20real=20fix)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- V10GroupedExpertsMM subclasses V10GroupedExperts ([E,k,n] layout shared,
+  fill path identical); ONLY _grouped_fc swaps pad+bmm -> the fused op
+- op pose (probed): x=[x], weight=[w], split_item=3, group_list_type=0
+  (cumulative ends), group_type=0; nn.Parameter must be .detach()-ed first
+- _GroupedMMFn: dx = the same op on the transposed VIEW (works, no
+  fallback); dw unsupported (routed experts FROZEN under MTP-LoRA — loud
+  guard directs full-param runs to GLM53_V10_GROUPED=1)
+- gates: CPU 5/5 (mock-op bitwise semantics, group_list, dx, guard, flag);
+  NPU-AB fwd rel=4.9e-3 dx=3.3e-3 (bf16 op tolerance); perf 5.4x at real
+  geometry (E=288 H=6144 f=2048 T=32768; loop 139.1ms -> 25.8ms)
+- wiring: v10_model/v10_mtp spec (priority over pad+bmm knob); v10_fill
+  buckets under either knob; flush_grouped single layout both variants
+- known: tolerance-class (not bitwise) — step-1 cce/cacc canary vs
+  3.523/0.331 baseline gates the training restart
+---
+ scripts/v10/tests/bench_grouped_mm.py    | 104 +++++++++++
+ scripts/v10/tests/test_v10_grouped_mm.py | 222 +++++++++++++++++++++++
+ scripts/v10/v10_fill.py                  |  24 ++-
+ scripts/v10/v10_grouped_mm.py            | 135 ++++++++++++++
+ scripts/v10/v10_model.py                 |   7 +-
+ scripts/v10/v10_mtp.py                   |   7 +-
+ 6 files changed, 489 insertions(+), 10 deletions(-)
+ create mode 100644 scripts/v10/tests/bench_grouped_mm.py
+ create mode 100644 scripts/v10/tests/test_v10_grouped_mm.py
+ create mode 100644 scripts/v10/v10_grouped_mm.py
+
+diff --git a/scripts/v10/tests/bench_grouped_mm.py b/scripts/v10/tests/bench_grouped_mm.py
+new file mode 100644
+index 0000000..aa10223
+--- /dev/null
++++ b/scripts/v10/tests/bench_grouped_mm.py
+@@ -0,0 +1,104 @@
++#!/usr/bin/env python
++"""Perf smoke: the fused grouped op vs the per-expert python loop at the
++REAL GLM-5.3-Flash MoE geometry (E=288, H=6144, f=2048).
++
++Run inside the 92 container:
++  PYTHONPATH=... python3 bench_grouped_mm.py
++Timing only (no correctness — that's the A/B's job)."""
++import os
++import sys
++import time
++
++import torch
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++V10 = os.path.dirname(HERE)
++for p in (V10, HERE):
++    if p not in sys.path:
++        sys.path.insert(0, p)
++
++import v10_grouped_mm as gmm  # noqa: E402
++from v10_grouped_mm import V10GroupedExpertsMM  # noqa: E402
++
++
++def main():
++    import torch_npu  # noqa: F401
++    dev = torch.device("npu:0")
++    torch.npu.set_device(dev)
++    E, H, f = 288, 6144, 2048
++    T = int(os.environ.get("T", "32768"))
++    class Cfg:
++        pass
++    c = Cfg()
++    c.hidden_size = H
++    c.moe_ffn_hidden_size = f
++    c.tensor_model_parallel_size = 1
++    c.params_dtype = torch.bfloat16
++    c.activation_func_clamp_value = 10.0
++    m = V10GroupedExpertsMM(E, c).to(dev)
++    with torch.no_grad():
++        m.w1.uniform_(-0.02, 0.02)
++        m.w2.uniform_(-0.02, 0.02)
++    m.w1.requires_grad_(False)
++    m.w2.requires_grad_(False)
++    # skewed routing: multinomial-ish counts summing to T
++    torch.manual_seed(11)
++    w = torch.rand(E)
++    w[3] = 40.0                                 # one hot expert
++    cnt = torch.multinomial(w, T, replacement=True)
++    counts = torch.bincount(cnt, minlength=E)
++    x = (torch.randn(T, H, dtype=torch.bfloat16) * 0.5).to(dev)
++    probs = torch.rand(T, dtype=torch.bfloat16).to(dev)
++    tpe = counts.to(dev)
++
++    def bench(fn, n=5):
++        fn()                                     # warmup
++        torch.npu.synchronize()
++        t0 = time.time()
++        for _ in range(n):
++            fn()
++        torch.npu.synchronize()
++        return (time.time() - t0) / n
++
++    # 1) the fused module (op fwd + swiglu + op fwd)
++    t_mm = bench(lambda: m(x, tpe, probs))
++    # 2) the equivalent per-expert python loop (SequentialMLP-style math)
++    def loop():
++        gl = m._group_list(tpe, dev)
++        tpe_c = torch.diff(
++            gl, prepend=torch.zeros(1, dtype=gl.dtype, device=gl.device))
++        s = 0
++        outs = []
++        for e in range(E):
++            cc = int(tpe_c[e])
++            if cc:
++                y = x[s:s + cc] @ m.w1[e]
++                gate, up = y.chunk(2, dim=-1)
++                gate = gate.clamp(max=10.0)
++                up = up.clamp(min=-10.0, max=10.0)
++                inter = torch.nn.functional.silu(gate) * up
++                inter = inter * probs[s:s + cc].to(inter.dtype).unsqueeze(-1)
++                outs.append(inter @ m.w2[e])
++                s += cc
++        return torch.cat(outs)
++    t_loop = bench(loop)
++    # 3) the op alone (fwd, one fc)
++    gl = m._group_list(tpe, dev)
++    t_op = bench(lambda: gmm._grouped_mm(x, m.w1, gl))
++    # 4) the dx backward alone
++    xg = x.detach().clone().requires_grad_(True)
++    def bwd():
++        y = gmm._GroupedMMFn.apply(xg, m.w1, gl)
++        y.backward(torch.ones_like(y))
++    t_bwd = bench(bwd, n=3)
++    print(f"[BENCH] E={E} H={H} f={f} T={T}")
++    print(f"[BENCH] module(op x2+swiglu)={t_mm*1e3:.1f}ms  "
++          f"loop(288-expert)={t_loop*1e3:.1f}ms  speedup={t_loop/t_mm:.2f}x")
++    print(f"[BENCH] op-alone(fc1)={t_op*1e3:.1f}ms  "
++          f"op-dx-bwd={t_bwd*1e3:.1f}ms")
++    print(f"[BENCH] est per-layer fwd saving = {(t_loop-t_mm)*1e3:.1f}ms "
++          f"x 46 layers = {(t_loop-t_mm)*46:.1f}s/step-fwd-half")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/v10/tests/test_v10_grouped_mm.py b/scripts/v10/tests/test_v10_grouped_mm.py
+new file mode 100644
+index 0000000..144079d
+--- /dev/null
++++ b/scripts/v10/tests/test_v10_grouped_mm.py
+@@ -0,0 +1,222 @@
++#!/usr/bin/env python
++"""V10GroupedExpertsMM tests — the fused-op grouped MoE.
++
++CPU part: _grouped_mm is mocked with the per-group loop, validating
++everything EXCEPT the op call itself: the op-pose plumbing (group_list
++construction, weight layout), the swiglu/clamp/probs semantics vs the
++SequentialMLP reference, the dx backward, and the frozen guard.
++
++NPU part (--npu): the real torch_npu.npu_grouped_matmul vs the manual
++loop — fwd tolerance + the dx backward. Run inside the 92 container:
++  python3 test_v10_grouped_mm.py --npu
++"""
++import os
++import sys
++
++import torch
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++V10 = os.path.dirname(HERE)
++for p in (V10, HERE):
++    if p not in sys.path:
++        sys.path.insert(0, p)
++
++import v10_grouped_mm as gmm  # noqa: E402
++from v10_grouped_mm import V10GroupedExpertsMM  # noqa: E402
++
++
++def _mock_grouped_mm(x, w, group_list):
++    """CPU stand-in for the fused op: y[t] = x[t] @ w[g(t)] — the op's
++    convention (w [E, k, n], x.K == w.dim1). group_list = cumulative ends
++    (type 0)."""
++    out = x.new_empty((x.shape[0], w.shape[2]))
++    tpe = torch.diff(
++        group_list,
++        prepend=torch.zeros(1, dtype=group_list.dtype,
++                            device=group_list.device))
++    s = 0
++    for e in range(w.shape[0]):
++        c = int(tpe[e])
++        if c:
++            out[s:s + c] = x[s:s + c] @ w[e]
++            s += c
++    assert s == x.shape[0]
++    return out
++
++
++def _ref_experts(x, counts, w1, w2, probs=None, clamp=10.0):
++    """The manual per-expert loop = SequentialMLP semantics (w [in, out])."""
++    outs = []
++    s = 0
++    for e, c in enumerate(counts):
++        xe = x[s:s + c]
++        y = xe @ w1[e]
++        gate, up = y.chunk(2, dim=-1)
++        gate = gate.clamp(max=clamp)
++        up = up.clamp(min=-clamp, max=clamp)
++        inter = torch.nn.functional.silu(gate) * up
++        if probs is not None:
++            inter = inter * probs[s:s + c].unsqueeze(-1)
++        outs.append(inter @ w2[e])
++        s += c
++    return torch.cat(outs)
++
++
++def _mod(E=4, H=20, f=8, tp=1):
++    class Cfg:
++        pass
++    c = Cfg()
++    c.hidden_size = H
++    c.moe_ffn_hidden_size = f
++    c.tensor_model_parallel_size = tp
++    c.params_dtype = torch.float32          # CPU math in fp32 (NPU: bf16)
++    c.activation_func_clamp_value = 10.0
++    torch.manual_seed(3)
++    m = V10GroupedExpertsMM(E, c)
++    with torch.no_grad():
++        m.w1.normal_(0, 0.02)
++        m.w2.normal_(0, 0.02)
++    m.w1.requires_grad_(False)
++    m.w2.requires_grad_(False)
++    return m
++
++
++def test_forward_matches_manual_loop():
++    m = _mod()
++    counts = [3, 0, 5, 2]                    # includes an EMPTY expert
++    T = sum(counts)
++    x = torch.randn(T, 20, dtype=torch.float32)
++    probs = torch.rand(T, dtype=torch.float32)
++    orig = gmm._grouped_mm
++    gmm._grouped_mm = _mock_grouped_mm
++    try:
++        out, bias = m(x, torch.tensor(counts), probs)
++    finally:
++        gmm._grouped_mm = orig
++    ref = _ref_experts(x, counts, m.w1, m.w2, probs)
++    assert bias is None
++    # atol covers fp32 matmul layout-order noise (~1e-8 observed)
++    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
++
++
++def test_group_list_cumulative_ends():
++    m = _mod()
++    tpe = torch.tensor([3, 0, 5, 2])
++    gl = m._group_list(tpe, torch.device("cpu"))
++    assert gl.dtype == torch.int64
++    assert gl.tolist() == [3, 3, 8, 10]      # non-decreasing, empty = repeat
++
++
++def test_backward_dx():
++    """The custom Function's dx = dy @ w_e (mock op) — vs the reference."""
++    m = _mod()
++    counts = [2, 3, 0, 1]
++    T = sum(counts)
++    x = torch.randn(T, 20, dtype=torch.float32, requires_grad=True)
++    orig = gmm._grouped_mm
++    gmm._grouped_mm = _mock_grouped_mm
++    try:
++        gl = m._group_list(torch.tensor(counts), x.device)
++        y = gmm._GroupedMMFn.apply(x, m.w1, gl)
++        w = torch.randn_like(y)
++        y.backward(w)
++        dx = x.grad.clone()
++    finally:
++        gmm._grouped_mm = orig
++    # reference: y = x @ w1[e] -> dx[t] = w[t] @ w1[g(t)]^T
++    x3 = x.detach().clone().requires_grad_(True)
++    y3 = _mock_grouped_mm(x3, m.w1, gl)
++    y3.backward(w)
++    torch.testing.assert_close(dx, x3.grad, rtol=1e-5, atol=1e-5)
++
++
++def test_frozen_guard():
++    m = _mod()
++    m.w1.requires_grad_(True)                # full-param MTP scenario
++    try:
++        m(torch.randn(4, 20), torch.tensor([1, 1, 1, 1]))
++        raised = False
++    except RuntimeError as e:
++        raised = "FROZEN" in str(e)
++    assert raised, "full-param experts must be rejected on the fused path"
++
++
++def test_spec_wiring_priority():
++    """mm_enabled() flag logic (priority over the pad+bmm knob)."""
++    old_mm = os.environ.get("GLM53_V10_GROUPED_MM")
++    old_g = os.environ.get("GLM53_V10_GROUPED")
++    try:
++        os.environ["GLM53_V10_GROUPED_MM"] = "1"
++        os.environ["GLM53_V10_GROUPED"] = "1"
++        assert gmm.mm_enabled() is True
++        os.environ.pop("GLM53_V10_GROUPED_MM")
++        assert gmm.mm_enabled() is False
++    finally:
++        for k, v in (("GLM53_V10_GROUPED_MM", old_mm),
++                     ("GLM53_V10_GROUPED", old_g)):
++            if v is None:
++                os.environ.pop(k, None)
++            else:
++                os.environ[k] = v
++
++
++def _npu_ab():
++    """The real op vs the manual loop (fwd + dx), NPU."""
++    import torch_npu  # noqa: F401
++    dev = torch.device("npu:0")
++    torch.npu.set_device(dev)
++    E, H, f = 8, 512, 128                    # 2f=256 != H (non-degenerate)
++    class Cfg:
++        pass
++    c = Cfg()
++    c.hidden_size = H
++    c.moe_ffn_hidden_size = f
++    c.tensor_model_parallel_size = 1
++    c.params_dtype = torch.bfloat16
++    c.activation_func_clamp_value = 10.0
++    torch.manual_seed(7)
++    m = V10GroupedExpertsMM(E, c).to(dev)
++    with torch.no_grad():
++        m.w1.normal_(0, 0.02)
++        m.w2.normal_(0, 0.02)
++    m.w1.requires_grad_(False)
++    m.w2.requires_grad_(False)
++    counts = [64, 0, 128, 33, 17, 1, 200, 41]
++    T = sum(counts)
++    x = (torch.randn(T, H, dtype=torch.bfloat16) * 0.5).to(dev)
++    probs = torch.rand(T, dtype=torch.bfloat16).to(dev)
++    out, _ = m(x, torch.tensor(counts), probs)
++    xf, w1f, w2f, pf = (x.float().cpu(), m.w1.float().cpu(),
++                        m.w2.float().cpu(), probs.float().cpu())
++    ref = _ref_experts(xf, counts, w1f, w2f, pf)
++    md = (out.float().cpu() - ref).abs().max().item()
++    scale = ref.abs().max().item()
++    print(f"[NPU-AB] fwd maxdiff={md:.3e} scale={scale:.3e} "
++          f"rel={md / max(scale, 1e-9):.3e}")
++    assert md / max(scale, 1e-9) < 3e-2, "fwd tolerance breach"
++    # dx backward: y = x @ w1[e] -> dx = dy @ w1[e]^T
++    xg = x.detach().clone().requires_grad_(True)
++    y = gmm._GroupedMMFn.apply(xg, m.w1,
++                               m._group_list(torch.tensor(counts), dev))
++    y.backward(torch.ones_like(y))
++    dx = xg.grad.float().cpu()
++    x2 = xf.clone().requires_grad_(True)
++    y2 = _mock_grouped_mm(x2, w1f,
++                          torch.tensor([64, 64, 192, 225, 242, 243, 443, 484]))
++    y2.sum().backward()
++    mdg = (dx - x2.grad).abs().max().item()
++    print(f"[NPU-AB] dx maxdiff={mdg:.3e}")
++    assert mdg < 5e-2, "dx tolerance breach"
++    print("NPU-AB-PASS")
++
++
++if __name__ == "__main__":
++    if "--npu" in sys.argv:
++        _npu_ab()
++    else:
++        test_forward_matches_manual_loop()
++        test_group_list_cumulative_ends()
++        test_backward_dx()
++        test_frozen_guard()
++        test_spec_wiring_priority()
++        print("CPU-PASS 5/5")
+diff --git a/scripts/v10/v10_fill.py b/scripts/v10/v10_fill.py
+index a1b2f6d..32b6ae3 100644
+--- a/scripts/v10/v10_fill.py
++++ b/scripts/v10/v10_fill.py
+@@ -207,9 +207,10 @@ def composite_fuse(parts, mode, tp_rank, tp_size):
+ 
+ 
+ def flush_grouped(grouped, li, lp, ckpt, targets, written, tp_rank, tp_size):
+-    """GLM53_V10_GROUPED=1 flush: build V10GroupedExperts w1/w2 from the
+-    recorded vendor expert keys. Layout (matches the SequentialMLP fill
+-    bit-for-bit after transpose):
++    """GLM53_V10_GROUPED=1 / GLM53_V10_GROUPED_MM=1 flush: build the stacked
++    expert weights from the recorded vendor expert keys. Layout — the SAME
++    [in, out] transposed storage for BOTH variants (the npu_grouped_matmul
++    op takes w [E, k, n]: y = x @ w, probed 2026-11-27):
+       w1[e] = cat(shard(gate,column), shard(up,column)).T  -> [H, 2f_loc]
+       w2[e] = shard(down,row).T                            -> [f_loc, H]
+     The transpose moves the TP dim to the LAST axis, so slicing the vendor
+@@ -266,8 +267,13 @@ def fill_model(model, vendor_dir, vc, mtp=False, verbose=True,
+             targets[name] = b
+ 
+     written, consumed, deferred, skipped = {}, set(), [], []
+-    # GLM53_V10_GROUPED=1: routed experts fill into V10GroupedExperts w1/w2
+-    grouped = {} if os.environ.get("GLM53_V10_GROUPED", "0") == "1" else None
++    # GLM53_V10_GROUPED=1 / GLM53_V10_GROUPED_MM=1: routed experts fill
++    # into the stacked experts module (either layout)
++    if os.environ.get("GLM53_V10_GROUPED_MM", "0") == "1" or \
++       os.environ.get("GLM53_V10_GROUPED", "0") == "1":
++        grouped = {}
++    else:
++        grouped = None
+ 
+     # bucket checkpoint keys
+     top = {}      # embed / lm_head / final norm
+@@ -548,9 +554,11 @@ def _mlp_rule(tail, k, li, lp, is_moe, composites, assign, grouped=None):
+         e = int(em[1])
+         proj = em[2]
+         if grouped is not None:
+-            # GLM53_V10_GROUPED=1: routed experts live in V10GroupedExperts
+-            # (w1 [E,H,2f_loc] / w2 [E,f_loc,H], transposed dense layout) —
+-            # record the vendor keys; the flush builds w1/w2 in one pass.
++            # GLM53_V10_GROUPED=1 / GLM53_V10_GROUPED_MM=1: routed experts
++            # live in the stacked module (w1/w2 — pad+bmm transposed layout
++            # or the fused-MM [out,in] layout, decided by flush_grouped's
++            # param-shape probe) — record the vendor keys; the flush builds
++            # w1/w2 in one pass.
+             grouped.setdefault((lp, li), {}).setdefault(e, {})[proj] = k
+             return
+         if proj == "gate_proj":
+diff --git a/scripts/v10/v10_grouped_mm.py b/scripts/v10/v10_grouped_mm.py
+new file mode 100644
+index 0000000..1268115
+--- /dev/null
++++ b/scripts/v10/v10_grouped_mm.py
+@@ -0,0 +1,135 @@
++"""V11 grouped MoE experts — npu_grouped_matmul fwd + custom dx backward.
++
++Ledger #22's real fix (the V10 hangover): V10GroupedExperts (pad+bmm) is
++bitwise-correct but 15-20% SLOWER than the sequential loop — the pad/
++gather/scatter workspace traffic beats the saved launches. This module
++subclasses it and swaps ONLY the fc matmul:
++
++  _grouped_fc: pad+bmm  ->  npu_grouped_matmul (the CANN fused op)
++
++Op pose (probed 2026-11-27 on 910_9391, torch_npu 2.10/CANN 9.2.1):
++    torch_npu.npu_grouped_matmul(
++        x=[x],               # Tensor[] — BOTH x and weight are LISTS
++        weight=[w],          # Tensor[] — the 3D [E, k, n] inside one list
++        split_item=3,        # single fused output tensor
++        group_list_type=0,   # group_list = cumulative ENDS (non-decreasing,
++                             # empty groups = repeated values)
++        group_type=0,        # split-M: the x rows grouped
++        group_list=gl)[0]    # [E] int64 tensor
++  WEIGHT LAYOUT: [E, k, n] (y = x @ w — the op checks x.dim1 == w.dim1) —
++  the SAME [in, out] transposed storage as V10GroupedExperts, so the fill
++  path (flush_grouped) is IDENTICAL for both variants.
++
++Backward: the bare op has NO registered backward (2026-11-20 probe:
++x.grad=None). _GroupedMMFn supplies dx = dy @ w_e^T via the SAME op on
++the transposed VIEW (w.transpose(1,2) = [E, n, k], exactly the op's
++convention); a per-group matmul loop is the fallback when the kernel
++rejects the non-contiguous view. dw is NOT implemented — under MTP-LoRA
++the routed experts are FROZEN (v10_lora.py: routed experts never adapted;
++step-1 GRAD AUDIT mtp-grads=0). Full-param MTP runs must use the pad+bmm
++path (GLM53_V10_GROUPED=1).
++
++Numerics: the op's reduction order differs from the per-expert loop ->
++tolerance-class (NOT bitwise). Gates: CPU suite (mock op, bitwise vs the
++reference loop) + NPU A/B (fwd/dx maxdiff) + the step-1 cce/cacc canary
++(vs 3.523/0.331 baseline) once training restarts.
++
++Env: GLM53_V10_GROUPED_MM=1 selects this class in BOTH the main stack
++(v10_model.build_layer_specs) and the MTP block (v10_mtp.build_mtp_block_
++spec); takes priority over GLM53_V10_GROUPED=1.
++"""
++import os
++
++import torch
++
++from v10_grouped_experts import V10GroupedExperts
++
++
++def mm_enabled():
++    """Env knob GLM53_V10_GROUPED_MM=1: swap the pad+bmm experts for the
++    fused npu_grouped_matmul variant. Takes priority over the pad+bmm
++    knob (GLM53_V10_GROUPED=1)."""
++    return os.environ.get("GLM53_V10_GROUPED_MM", "0") == "1"
++
++
++def _grouped_mm(x, w, group_list):
++    """One npu_grouped_matmul call in the probed pose (see module doc).
++
++    x [T, k] contiguous; w [E, k, n]; group_list [E] int64 cumulative
++    ends. Returns [T, n]. nn.Parameter must be unwrapped — the op's
++    pybind cast rejects Parameter instances.
++    """
++    import torch_npu
++    if isinstance(w, torch.nn.Parameter):
++        w = w.detach()                       # plain view, same storage
++    return torch_npu.npu_grouped_matmul(
++        x=[x], weight=[w], split_item=3, group_list_type=0, group_type=0,
++        group_list=group_list)[0]
++
++
++class _GroupedMMFn(torch.autograd.Function):
++    """The differentiable wrapper: op fwd, op-with-transposed-w dx bwd."""
++
++    @staticmethod
++    def forward(ctx, x, w, group_list):
++        ctx.save_for_backward(w, group_list)
++        y = _grouped_mm(x, w, group_list)
++        return y
++
++    @staticmethod
++    def backward(ctx, dy):
++        w, group_list = ctx.saved_tensors
++        dy = dy.contiguous()
++        E, k, n = w.shape
++        if dy.shape[-1] != n:
++            raise RuntimeError(
++                f"_GroupedMMFn.backward: dy {tuple(dy.shape)} incompatible "
++                f"with w {tuple(w.shape)}")
++        wT = w.transpose(1, 2)                       # [E, n, k] view
++        try:
++            dx = _grouped_mm(dy, wT, group_list)
++            return dx, None, None
++        except Exception:
++            pass
++        dx = dy.new_empty((dy.shape[0], k))
++        tpe = torch.diff(
++            group_list,
++            prepend=torch.zeros(1, dtype=group_list.dtype,
++                                device=group_list.device))
++        s = 0
++        for e in range(E):
++            c = int(tpe[e])
++            if c:
++                dx[s:s + c] = dy[s:s + c] @ wT[e]
++                s += c
++        return dx, None, None
++
++
++class V10GroupedExpertsMM(V10GroupedExperts):
++    """Drop-in for SequentialMLP (EP=1, all experts local) — the fused-op
++    variant of V10GroupedExperts. Weights/layout/fill identical; ONLY the
++    fc matmul swaps pad+bmm -> the op."""
++
++    def _group_list(self, tokens_per_expert, device):
++        """[E] int64 cumulative ends on `device` (type-0 contract)."""
++        tpe = tokens_per_expert.to(device=device, dtype=torch.int64)
++        return torch.cumsum(tpe, dim=0)
++
++    def _grouped_fc(self, x, w, tokens_per_expert):
++        """x [T, in] -> per-expert x @ w_e -> [T, out] via the fused op."""
++        gl = self._group_list(tokens_per_expert, x.device)
++        x = x.contiguous() if not x.is_contiguous() else x
++        return _GroupedMMFn.apply(x, w, gl)
++
++    def forward(self, permuted_local_hidden_states, tokens_per_expert,
++                permuted_probs=None, **kwargs):
++        if self.w1.requires_grad or self.w2.requires_grad:
++            # dw not implemented on the fused path (the op's dw form is
++            # rejected by aclnnGroupedMatmulV5, ledger #22) — full-param
++            # MTP runs must use the pad+bmm path instead.
++            raise RuntimeError(
++                "V10GroupedExpertsMM requires FROZEN routed experts "
++                "(MTP-LoRA). For full-param MTP set GLM53_V10_GROUPED=1 "
++                "and unset GLM53_V10_GROUPED_MM.")
++        return super().forward(permuted_local_hidden_states,
++                               tokens_per_expert, permuted_probs, **kwargs)
+diff --git a/scripts/v10/v10_model.py b/scripts/v10/v10_model.py
+index a7fe71a..c147b6b 100644
+--- a/scripts/v10/v10_model.py
++++ b/scripts/v10/v10_model.py
+@@ -89,7 +89,12 @@ def build_layer_specs(cfg, vc, num_layers=None):
+     moe_mlp = get_moe_module_spec(use_te=False, num_experts=cfg.num_moe_experts,
+                                   moe_grouped_gemm=False)
+     from v10_grouped_experts import V10GroupedExperts, grouped_enabled
+-    if grouped_enabled():
++    from v10_grouped_mm import V10GroupedExpertsMM, mm_enabled
++    if mm_enabled():
++        # V11 fused-op experts (ledger #22's real fix): npu_grouped_matmul
++        # fwd + custom dx bwd. Requires FROZEN routed experts (MTP-LoRA).
++        moe_mlp.keywords["submodules"].experts = V10GroupedExpertsMM
++    elif grouped_enabled():
+         # pad+bmm experts (launch-bound fix, ledger #17): drop-in for
+         # SequentialMLP — same build call (num_local_experts, config,
+         # pg_collection=, name=) and same forward signature.
+diff --git a/scripts/v10/v10_mtp.py b/scripts/v10/v10_mtp.py
+index 318d4c9..ea45273 100644
+--- a/scripts/v10/v10_mtp.py
++++ b/scripts/v10/v10_mtp.py
+@@ -192,7 +192,12 @@ def build_mtp_block_spec(num_experts=288):
+     moe = get_moe_module_spec(use_te=False, num_experts=num_experts,
+                               moe_grouped_gemm=False)
+     from v10_grouped_experts import V10GroupedExperts, grouped_enabled
+-    if grouped_enabled():
++    from v10_grouped_mm import V10GroupedExpertsMM, mm_enabled
++    if mm_enabled():
++        # V11 fused-op experts (ledger #22's real fix) — frozen experts
++        # under MTP-LoRA only (dw not implemented on the fused path).
++        moe.keywords["submodules"].experts = V10GroupedExpertsMM
++    elif grouped_enabled():
+         # the MTP draft layer is MoE too — same pad+bmm swap (mtp.experts
+         # is full-param trainable per the freeze contract)
+         moe.keywords["submodules"].experts = V10GroupedExperts
+-- 
+2.56.0.windows.4
+

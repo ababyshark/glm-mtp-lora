@@ -1,4 +1,4 @@
-# V10.1 训练契约与实现 — LoRA(BF16)+full-MTP（V10.1 = V10 + V8 配方成分全量恢复）
+# V10 训练总账 — 契约、配置演化与两臂终局（V10.0→V10.5 + 臂 B；V10.1 = V10 + V8 配方成分全量恢复）
 
 ## 〇、目的与北极星（2026-11-22 成文，铁律 #8 方案先行）
 
@@ -15,6 +15,7 @@ mcore 探针（CE/agree on 训练分布）只是诊断工具（§11.5 教训）�
 - **V10.1 = V10 + V8 配方成分全量恢复**：KL(main‖draft)×2.33 +
   agree-CE×0.5 + margin×0.3(m=0.5)——成分清查见 git 2d7f951
 - 判据：V10.1 的 K̄ ≥ 3.52 ⇔ 配方修复成立 ⇔ LF+mcore 迁移正名
+  - 结局（2026-11-30 补）：**配方修复失败**——K̄ G1 2.342 / G2 2.426（V10.3_PLAN §〇 证据表）
 - **V10.2 = V10.1 + draft-CE 降权（1.0→0.25，蒸馏主导）**：
   §11.6 机理分析的核心推论——CE-on-gold 在"主模型 argmax ≠ gold"的
   位置上与接受率指标**反向**（把 draft 概率推离主模型的选择）；
@@ -22,6 +23,29 @@ mcore 探针（CE/agree on 训练分布）只是诊断工具（§11.5 教训）�
   anti-alignment 存在。单变量 A/B：V10.1(CE 1.0) vs V10.2(CE 0.25)，
   其余配方不变（KL 2.33 / agree 0.5 / margin 0.3 / 数据/seed 一致）。
   判据：同步数下 V10.2 的 K̄ 曲线高于 V10.1 ⇒ anti-alignment 假说成立。
+  - 结局（2026-11-30 补）：**更差**——K̄ G1 1.962 / G2 2.007（V10.3_PLAN §〇）
+- V10.3（2026-11-23 立项）：联训配方止血（窄域覆写减速 + 蒸馏纯净 + 冻结脆弱面）→ `V10.3_PLAN.md`
+- V10.4（2026-11-24 立项）：chenhao 对齐单机 MTP-CE（w8a8 底座 + 200k seq128k + 链式 β-CE，.95）→ `V10.4_PLAN.md`；CP 考古断路（旧机已回收，#27）
+- **V10.5 = 臂 A（全冻结 + MTP-LoRA + chain-CE）**：cp30 微负（均值 −0.10）→ cp100 K̄=3.866 判负**关账** → `V10_ARM_A_ARCHIVE.md`
+- **臂 B（冻结 backbone + 全参 MTP，MTP_ONLY=1）**：当晚多轮尝试后死于 h0 门 9.6469 + 146MiB OOM，**未获数据** → §10.5.4
+- **臂 TV（V10.6，2026-11-30）= 臂 A 复活**：cp30 续训 + TV 混合 loss（TV_W=9 复刻 xpress ce:0.1/tv:0.9）；10:28 假启动（教师源缺失）→ 11:11 二发 → 11:45 OOM#1 → 11:52 三发 → 12:27 OOM#2（TV 反向保存量）→ 修复 #2 后 **12:37:54+8 四发** → §10.5.5
+- **状态（2026-11-30 10:29+8）**：臂 TV 在跑（boot/fill 中）；评测容器 vllm-dspark-eval-v104 已停（16 卡让位，DSpark 5 轮评测全数出清）
+
+### 〇.5 配置演化速览（2026-11-30 补，防误读）
+
+**先读这张表再读 §一**——"训练了什么"随版本变过三次。§一描述的是 V10.1
+契约设计面，**不是**后来实际在跑的臂：
+
+| 配置 | Backbone | MTP (layers.45) | 结局 |
+|---|---|---|---|
+| V10/V10.1/V10.2（契约面 = §一） | LoRA（259 靶/518 张量） | **全参**（592 张量） | K̄ 3.52 → 2.49 → 1.96，判负（§11、V10.3_PLAN §〇） |
+| **V10.5 臂 A**（.96→.92 实跑） | **完全冻结**（无 LoRA） | 基座冻结 + **MTP-LoRA**（mtp.*.lora_A/B，LR 1e-4） | cp100 K̄=3.866 判负关账（§10.5.3、V10_ARM_A_ARCHIVE） |
+| **臂 B**（证伪实验） | 完全冻结 | **全参**（MTP_ONLY=1） | 多轮尝试后 h0 门 9.6469 + OOM 双杀，未获数据（§10.5.4） |
+
+⚠️ **常见误读**（§10.5.3 曾中招、2026-11-28 16:10 更正）：臂 A **不是**
+"backbone-LoRA + 冻结 MTP"——那是 boot 行误读；缝合 delta 表证实臂 A 动的
+张量全是 `mtp.eh_proj`。运行时佐证：.96 末跑 GRAD AUDIT = lora-grads 12 /
+mtp-grads 0 / frozen 0（§10.5 锚点）。
 
 
 
@@ -33,6 +57,10 @@ mcore 探针（CE/agree on 训练分布）只是诊断工具（§11.5 教训）�
 ---
 
 ## 一、训练对象（用户裁决：主权重+MTP 都微调；真全参不可行 ~225G/卡）
+
+> ⚠️ 本节 = **V10.1 契约设计面**（2026-11-22 成文）。实际跑过的臂与此不同：
+> 臂 A（V10.5）= 全冻结 + MTP-LoRA；臂 B = 冻结 backbone + 全参 MTP。
+> 速览见 §〇.5，勿用本节回答"我们原来训了什么"。
 
 ### 1.1 LoRA 精确清单（hook 注入式，fill 键名零破坏，B 零初始化）
 
@@ -99,7 +127,7 @@ draft head = 主 lm_head（冻结，共享）。
 
 ---
 
-## 五、当前结果（50 步探针 + CP50 评测，.40 mtpV8）
+## 五、V10.1 早期结果（50 步探针 + CP50 评测，.40 mtpV8，2026-11-20；"当前"已成史）
 
 | 指标 | 基线 (fresh fill) | CP50 (50 步) | Δ |
 |---|---|---|---|
@@ -113,7 +141,10 @@ CP50 master round-trip 首验通过。**续训**：1000 步从 CP50 起
 
 ---
 
-## 六、性能账（profiling 结论）
+## 六、性能账（profiling 结论；短序列时代 S≤1024 的画像）
+
+> 128k + V11 时代已变迁：发射风暴解除、16 卡 AICore 96-97% 纯计算态、
+> ~357s/步——见 §10.5 与 #26。本节数字勿用于 128k 时代推演。
 
 - CPU-bound：主进程 143% CPU vs AI Core 1-5%——launch-bound
 - ~2 万小发射/步：MoE 顺序循环 24k（最大头）+ KDA chunk 5.4k +
@@ -147,7 +178,10 @@ CP 策略：250/500/750/1000；续训 --load-cp ...cp{N}_rank{rank}.pt
 | 19 | **diag EVAL-FIXED argmax-agree 广播 bug**：`full.argmax(-1)` 带 batch 维 [S-1,1] 与 tgt [S-1] 比较广播成 [S-1,S-1]（~100 万 mostly-False 对）→ agree 恒报 ~0.013 垃圾值。**数学矛盾检获**：draft CE 1.30 → 命中率 ≥27%，1.29% 不可能。危害 = 假"对齐崩溃"信号 → 错误干预（降 lr/回退配方）。修复 = argmax 后 squeeze。**当前 run（旧代码在跑）的 EVAL-FIXED agree 仍报垃圾值——忽略之，看 train-batch agree（正确）与 EVAL-FIXED CE（正确）；下次重启恢复** | ✅ 修（下次启动生效） |
 | 20 | **eval_d15 深度循环缩进脱出**：`accept.append`/`ces.append`/`h_prev=d_k.detach()` 三行缩进在 `for k` 循环外 → 25 格矩阵退化成 5 个跨深度混合值，且 h_prev 从不链式（D2-D5 全用主 hidden）→"baseline 最优、CE 反升至 9.54"的反常假象数据。修复 = 三行缩进进循环（每深度独立记录 + 真链式）。**教训：评测脚本先验形态（基线应劣于训练后、深度衰减应单调）再采信数字**；本次靠"每行只有 1 列 + 与旧跑数字逐位一致"两条线索定位 | ✅ 修（2026-11-21，矩阵已重测） |
 | 21 | **grouped 专家三连 bug（接线冒烟检获）**：① `_grouped_fc` 对 [in,out] 转置存储参数做了 `bmm(x, w.transpose)`（期望 [out,in]）——fc2 形状必炸、fc1 仅因单测 H=fc1_out 巧合潜伏（真实 7168/256 必炸）；修复 = 去 transpose。② dispatcher `tokens_per_expert` 在 CPU 与 NPU 张量混算；修复 = `tpe.to(device)` + max_t 取 CPU 值免同步。③ **TP 双重 reduce**：RowParallelLinear 专家路径 `explicit_expert_comm=True` 跳过内部 reduce（layers.py:1341），combine 由 dispatcher `token_combine` 的 reduce-scatter 负责——grouped 模块自己又 reduce 一次 = 16× 过冲 → 饱和 → baseline CE 10.8（均匀随机）。修复 = 删手动 reduce。**终审锚点：grouped baseline eval 与 sequential 逐位对拍**（D1 accept 0.7140 = 0.7140，CE 1.3551 vs 1.3749 = bmm 求和序容差） | ✅ 修（2026-11-21） |
-| 22 | **grouped pad+bmm 性能倒退（裁决：默认关）**：chunk 扫描 64/256/512 稳态 dec=43/35/33s vs 顺序 25-28s——pad/gather/scatter 工作区流量（[E,chunk,H] 全物化，偏斜下 E×chunk×H ≫ T×H）> 省下的 ~24k launch。正确性 ✓（chunk 间 loss/gnorm 逐位一致 + baseline 对拍）但慢 15-20%。**裁决：GLM53_V10_GROUPED 旋钮保留默认 OFF，长跑用顺序路径**；真修复 = npu_grouped_matmul（无 backward，需 fwd 用算子 + 自定义 dw backward）→ V11 范围 | 📋 V11 挂账 |
+| 22 | **grouped pad+bmm 性能倒退（裁决：默认关）**：chunk 扫描 64/256/512 稳态 dec=43/35/33s vs 顺序 25-28s——pad/gather/scatter 工作区流量（[E,chunk,H] 全物化，偏斜下 E×chunk×H ≫ T×H）> 省下的 ~24k launch。正确性 ✓（chunk 间 loss/gnorm 逐位一致 + baseline 对拍）但慢 15-20%。**裁决：GLM53_V10_GROUPED 旋钮保留默认 OFF，长跑用顺序路径**；真修复 = npu_grouped_matmul（op 无注册 backward，需自定义 autograd.Function）→ ✅ **V11 已落地（#25）** | ✅ 结案（V11 刀落地） |
+| 25 | **V11 grouped-mm 落地 + 社区对照修正（2026-11-27）**：`v10_grouped_mm.py`（commit ec84989）= V10GroupedExpertsMM 子类化 pad+bmm 模块（共享 [E,k,n] 布局与 fill 路径），仅换 `_grouped_fc` → npu_grouped_matmul；自定义 `_GroupedMMFn` 补 dx（同算子转置视图反乘，非连续视图实测可入算子，回退循环零触发）。门禁：CPU 5/5（mock 逐位）+ NPU A/B（fwd rel 4.9e-3 / dx 3.3e-3）+ 真几何微基准 **5.40×**（E=288 H=6144 f=2048 T=32768：139.1ms→25.8ms，模块级）；算子姿势坑（pybind 报错才暴露 schema）：**x 与 weight 都是列表**（weight=[3D张量]）、**nn.Parameter 必须 .detach() 解包**。**社区对照修正（用户追问触发）**：① MindSpeed **核心库**（AtomGit Ascend/MindSpeed ≠ MindSpeed-LLM，调研盲区）有公开 `mindspeed/ops/grouped_matmul.py` = 同款 autograd.Function（dx 同技巧；**dw 用 group_type=2 反轴姿势**：[inp.T] 当 x、[grad_output] 当 weight、k 轴分组——#22 旧结论"dw 不可行"系探测姿势单一所致，过度概括，将来全参数 MTP+融合可抄此姿势）；② MindSpeed-LLM 的 --moe-grouped-gemm **必须 --transformer-impl transformer_engine**（mcore 分组实现只在 TE 后端，local 从未实现即 backends.py L136）——内核劫持为 npu_gmm 融合算子（带 GMM+ADD wgrad 累加）；我们走 local 3 行 spec swap 免 TE shim；③ 他们性能表印证 #22 物理：ffn=32768 倒退 -5.3%、4096 +8.6%、16专家/卡 +44%——分组只在"专家小/每卡多"发射受限区间赢，我们是 288 专家 f=2048 正中收益区。**我们的差异化**：冻结专家 ⇒ 砍 dw（省反轴调用 + 大声守卫拦全参数误用）+ local 零依赖 + 双变体共用 fill + 自有验证门禁 | ✅ 已上线（.92 首跑中） |
+| 26 | **V11 之后瓶颈在哪（2026-11-27 立项，用户点名记录）**：#17 的发射风暴画像（143% CPU vs AICore 1-5%，MoE 24k + KDA 5.4k + 其他 3k）是**刀前证据**；V11 后 MoE 段 → ~600 发射（24k 的 2.5%），画像必然迁移但**新瓶颈未测**。候选排序（按刀前份额）：① KDA chunk 5.4k（余下最大发射源）；② teacher 逐层流式（run-18：fwd 峰 ~10G，流式读时间 = 带宽界）；③ attention 切块（ATTN_CHUNK=256 → 512 段/层）；④ CE chunk=128；⑤ K=5 MTP 链串行；⑥ hqueue cephfs 读；⑦ **NPU 真实计算成为瓶颈（健康态：风暴解除后 AICore 转起来——这是好结局不是问题）**。**测量计划**：(a) 步中采样 AICore%/CPU%（领先指标：CPU↓+AICore↑=风暴解除，当前 16:50 首采：worker 108% CPU，AICore 解析待修——npu-smi 列解析 awk 未对齐）；(b) py-spy top 定位 host 时间去向；(c) 训练日志的阶段墙钟；(d) step1 完整墙钟 vs .96 基准。**已知障碍：ph 计时器在真实路径是死的（#backlog）**——先修观测或直接 py-spy。首个 e2e 数值信号：**h0 质量门 CE=1.3024 = 健康带（~2-4）**——teacher 45 层前向（含全部 V11 MoE 层）正常，容差级算子未伤教师。**观测基建（2026-11-27 17:01，用户审计"无定期采样无数值记录"触发）**：`deploy/perf_sampler.sh` 落地并常驻 .92 宿主机——30s 周期采 worker CPU + 16 卡 AICore% + HBM → `/data/v104/perf/samples.csv` + 原始 npu-smi 全文存 `npu_raw.log`（列解析漂移的兜底）；**首采全卡 96-97% AICore / CPU 125%**——风暴解除从"单点证据"升级为"全舰队时间序列"；此后每个 run 默认带完整画像，18:13 以 step1 全程 CSV 裁决 #26 候选排序 | 🔍 调查中（step1 落地后定论） |
+| 27 | **共享专家 LoRA 零梯度（2026-11-27 18:00，cp10 缝合审计揪出）**：V10.5 配方 6 目标中 **shared.fc1/fc2 的 lora_B 十步精确零**（CP 开棺：4096/65536 元素全零；其余 4 目标 B 范数 0.009-0.040 健康）。**逐项排除**：缝合（忠实合并零）；V11 刀（spec swap 只碰 routed，代码已验）；mcore 门控链（use_shared_expert=True（moe_shared_expert_intermediate_size 已设）/ gate 默认 False / 共享不走独立 recompute）；**mcore CheckpointFunction**（random.py:621 backward = torch.autograd.backward 全反传——参数梯度兼容；DSA/eh 活着穿过同一包装佐证）；**v1 探针"三臂全复现"**（撤回——`perform_initialization=False` → torch.empty 零页 → 上游梯度数学上正确归零，非病理）；**CPU fp32 的 mcore MLP+钩子**（v2 探针随机权重后 fc1.B=2.25 / fc2.B=1.44 全活，含 mcore 自定义 autograd Function LinearWithGradAccumulationAndAsyncCommunication / _ReduceFromModelParallelRegion）。**残余嫌疑面**：① 完整 MoELayer 包装（router/dispatcher/`maybe_skip_or_early_return_by_cudagraph`/shared_expert_overlap——探针只到 MLP 级）；② bf16；③ NPU 算子；④ TP=16（钩子 row-branch reduce 真实开火）。**影响判定**：服务权重无损（B=0 折叠 = 共享侧 vendor 原值）；若训练前向共享也断 → 注意力适配器在残缺语境学习 vs serving 错配；.96 GRAD AUDIT 只数张量不查幅值（对此盲）→ 极可能 V10.5 出生即此态。**处置（用户裁决前）**：跑继续 + CPU 探针推进（MoELayer 级复刻全包装 → bf16 臂）→ 暂停窗口单卡 5min 实测验尸 + K̄ 同手裁决 V10.6。**cp20 复核（18:52，热身伪象排除）**：warmup=20 结束后共享 lora_B 仍精确 0.0000（eh 0.0256↑ / q_b 0.0578↑ 对照健康）；共享 lora_A 范数与 cp10 逐位相同（A 梯度需 B≠0——连锁死）；同期 cacc K1 = 0.65-0.69（vendor 起点 0.331 的 ~2×，注意力侧适配器在正常学习）。**探针链战果（v3/v5，19:00-19:10，probe_shared_lora_grad3/5.py）**：v3 = **真 MTP 块**（build_v10_model(mtp=True) + 真 MoELayer/router/dispatcher + GPTModel labels 路径 + apply_lora）——**全 6 目标梯度活**，但共享侧量级 = eh 的 1/10⁴（shared B≈2.4e-8 vs eh≈2.4e-4）；v5 = v3 + **SP 分片包装激活**（S=4096 > chunk_rows 触发 bomb-17 wrap 的分块路径——v3 的 S=16 是直通！）——**仍全活**。**CPU 可复刻面全部排除**（mcore MLP/钩子/自定义 Function/MoE 全包装/SP wrap/bf16-CPU）。**残余（全 CPU 不可复刻）**：① TP16 语义（钩子 row-branch 真实 all-reduce——理论核验数学正确）② NPU bf16 算子 ③ MM 专家类（GLM53_V10_GROUPED_MM=1）④ mcore RNG-tracker checkpoint（RECOMPUTE=full，探针撞"torch not compiled with CUDA"——需 torch_npu 环境）。**V10.4 CP 考古断路**（旧 CP 在已回收机器）——下一步 = NPU 单卡微探针（卡 0，微模型 ~2min，需用户批准）或暂停窗口 **→【19:50-20:00 暂停窗口实战，用户指示"cp30 落地即缝合评测"】探针链终局：v6 臂C（NPU+bf16+MM+SP wrap，补 npu_shim 后）全活；v7（**活跑全复刻**：recompute=full+uniform + mm=1 + SP wrap + 冻结 + **recompute-graph anchor**（L384-386，R8 已知坑重演：mcore full recompute 对无梯度输入直接弃图——v7 首跑图断即此，加 `h_prev.requires_grad_(True)` 锚后修复）+ 训练器同款 model.mtp 调用）——**共享 B=2.7e-08 仍活**。**探针链九连活（v2/v3/v5/v6C/v7），唯一剩余差异 = TP16 分片语义**（world=1 不可复刻；钩子/fc1列分/fc2行分+all-reduce 数学均理论核验正确）→ 续跑时插桩（grad-norm 打印开关）或 16 卡 torchrun 复刻待议。**npu_shim 教训（账）**：docker exec 不走 entrypoint → CANN env/PYTHONPATH 缺失 → torch_npu 不自动别名 torch.cuda → mcore save_loss_to_tracker/checkpoint 全崩；修法 = `torch.npu.set_device + from launch_ce_gate import npu_shim; npu_shim()`（L571-574 训练器同序）+ `PYTHONPATH=mcore:$PYTHONPATH`（-e 覆盖会抹掉容器预置 CANN 路径，launch 脚本 L32 注释早有警告）** | 🔴 调查中（余 TP16；插桩待续跑） |
 | 24 | **评测 tokenization 失配（检获于分组评测核查）**：d15 矩阵（含历史 eh 审计）用的 ce16p ids 是**无 system 段**的 tokenize 管线（882 tok），而训练消费的是 LF 模板形式（`<|system|>Reasoning Effort: Max`，cutoff 1024）——分布轻度漂移。d15 数字内部自洽但与训练形式不完全一致；分组评测改用训练忠实 tokenization（train_ds[ds_idx]），**两套数字不可横向对比**。已验证 train_ds 与 jsonl 同序（30000 条，ds[0]=jsonl[0]）
 | 23 | **EVAL-FIXED off-by-one（#19 修复引入）**：`_fixed_diag` 循环 `range(0, logits.shape[0]-1, 256)` 只约束起点——末块 `logits[768:1024]` 取满 256 行而 `tgt=input_ids[0,1:]` 只有 1023 → `am==tgt` 广播 1024 vs 1023 爆炸。首跑进程（内存=旧代码）不崩；续跑进程（新代码）每 10 步 16 连炸——**非致命包装按设计兜住，训练无损**，train-batch diag（真信号）完好。修复 = 循环以 tgt 长度为准 + end 钳位 + am reshape(-1)。教训：**"下次启动生效"的修复必须带着自己的回归测试**（#19 无测试→#23 引入） | ✅ 修（2026-11-21，下次启动生效） |
 
@@ -370,7 +404,7 @@ McoreBatcher → [B, S] 张量
 | 截断 | 右截断 1024 | 长样本（36k 字符 ≈ 9k token）截断丢失率待统计 |
 | on-policy | 未启用 | T2 线（.38 T0 修复后）——serving 分布采样的训练价值 |
 
-## 八、挂账
+## 八、挂账（2026-11-30 起：臂 A 关账、臂 B 未获数据、全线暂停——以下条目冻结待重启）
 
 1. HF 三方对拍（#13 strict-parity 离散分歧裁决）
 2. KDA fla_npu kernel（吞吐+AI Core 根治）
@@ -489,6 +523,627 @@ B=1 时每步 = 一个样本；cmb 混合医疗/代码/推理文本，单样本 
 1. **长度分组 batching**（按样本长度排序分桶）：步时方差消失 +
    pad 浪费（现 ~25%）回收，吞吐 +20% 左右——标准 LLM 实践
 2. loss 10 步 EMA 随步打印
+
+### 10.5.1 cp30 评测窗（2026-11-27 19:47-23:00，用户指定窗口，K̄ 苹果对苹果）
+
+**窗口执行**：cp30 落地（19:46:40，16 ranks）→ 容器法停训 → 缝合 cp30 → serve
+（mooncake-int:v0.30.0a3-1121，deepseek_mtp K=5 TP8 enforce_eager）→ bench ×2 轮
+→ vendor 对照 → 续跑。**坑与修**（均已入 run_on_92.sh / launch 脚本）：
+1. **DCMI 多容器冲突**：3 周龄闲置容器 `glm-5.3-train-mtp` 的 davinci 挂载触发
+   serve worker `std::logic_error`（"Different containers share the same device"）——
+   `docker stop` 清场后成功（可逆，事后已恢复）。
+2. **bench 数据格式**：agentbench_*.jsonl = `{"messages":[...]}` 聊天格式，stock
+   vllm CustomDataset 只认 `prompt` 列 → `run_on_92.sh prep-data` 扁平化到
+   /data/v104/eval_data（他们 specbench 目录只读不碰）。
+3. **引号嵌套**：pwsh→ssh→ssh→docker exec 多层引号必炸——here-string stdin 直通
+   （+ `# end` 尾行挡 PS 管道的 CR）。
+4. **PS 管道编码损坏（本次实锤）**：`Get-Content -Raw | ssh cat > file` 传含 CJK
+   注释的脚本，UTF-8 多字节被管道按本地编码重解码——launch 脚本 L60 行尾续行符
+   `\` 被吃掉 → bash 语法错误 → `docker exec -d` 静默失败（resume 假启动，日志
+   缺失+进程零）。**修法 = base64 传输**（本地 `[Convert]::ToBase64String(
+   [IO.File]::ReadAllBytes(f))` → 远端 `base64 -d >`，ASCII 免疫）+ 远端
+   `bash -n` 语法验证后再用。教训：**含 CJK 的脚本一律 base64 上传**。
+
+**K̄ 结果（同一管线、同一转换数据、seed 42、K=5，噪声底 ±0.004）：**
+
+| 数据集 | vendor | cp30 | **Δ（cp30 效应）** | 他们基线* |
+|---|---|---|---|---|
+| gsm8k | 4.310 | 4.256 | **-0.054** | 4.327 |
+| 0k_8k | 3.837 | 3.715 | **-0.122** | 3.003 |
+| 8k_16k | 3.640 | 3.561 | **-0.079** | 3.462 |
+| 16k_32k | 3.732 | 3.480 | **-0.252** | 3.945 |
+| 32k_64k | 2.500 | 2.550 | **+0.050** | 3.474 |
+| 64k_128k | 3.454 | 3.417 | **-0.036** | 3.446 |
+| 128k_256k（15 行） | 3.560 | 3.266 | **-0.294** | 3.431 |
+
+*他们基线 = 他们 patched 镜像 + 原始多轮数据（输入负载比我们重 28-70%，
+agentbench 线不可直接比；gsm8k/64k_128k 两处管线交叉验证差 0.008-0.017 = 管线可信）。
+
+**判读（2026-11-27 22:40）**：cp30 = **一致小负**（7 数据集 6 负 1 正，均值
+≈-0.10 / -2.8%）。领先解释 = 30 步早期扰动（adapter B 范数 0.03-0.06，对 K=5
+链式接受率敏感但未成型）。**决定性检验 = cp100 窗（已排 11/28 06:10 自动检查，
+gsm8k 快探针三点对照 vendor 4.310 / cp30 4.256 / cp100）**：回升 → 跑完 500；
+持平 → 用户拍板；继续下探 → 配方复盘（LR 1e-5 vs 接受率敏感性 / 链式 CE 与
+贪心一致性差距）。
+
+**resume 数据游标 bug（本窗口抓到，a58e32b）**：trainer L1049 的
+`skip_batches = max(skip_batches, restored)` 在 L783 预跳过之后执行 = 死代码；
+不显式传 `--skip-batches` 则续跑从 order[0] 重吃（前 30 窗重复训、h 库存尾 30 窗
+永不消费）。修 = launch `V10_SKIP` env。**h 库存审计**：500 个 h_row 文件 =
+batcher 顺序前 500 步精确全覆盖 ✓（150k 窗口池、9.12B token、131072 窗长）。
+
+**结果文件**：/data/v104/eval_results/dspark_result_glm53-mtp-{v105cp30,v105vendor}_*
+（我们前缀，未碰他们 result 目录）；服务日志 /data/v104/eval_logs/。
+
+### 10.5.2 bigcopy 事故与 vendor 一致性修复（2026-11-27 22:40 - 11-28 05:10）
+
+**现象**：cp30 续跑两次点火两次崩（22:44/22:53），fill 在 `up_proj.weight`
+"column" 切片报 `shape [128,4096] invalid for input of size 0`（ranks
+2,3,4,13,14,15）。根因不在 trainer。
+
+**根因链（取证耗时 ~6h，教训密集）**：
+1. 跳板机上 zhujieming 账号下一条 nohup 管道（PPID=1，11/27 22:58:21+8 起）：
+   `ssh -T .96 "tar cf - -C /data/v104 vendor_bf16 data_full128k" |
+   ssh -T .92 "tar xf - -C /data/v104"`，stderr→/tmp/bigcopy.log。启动者为
+   瞬时连接（源端口 60467，办公网 NAT 出口），指纹 = 用户另一 agent 会话
+   （.bash_history 有 __MCP_START__ eval 模式痕迹，非本会话——本会话全程
+   只读 relay，不在场证明完整）。
+2. 22:40s 的更早失败尝试截断了 model-00059（6.35MB 残尸）→ 我们的两次
+   resume 撞上越界读。
+3. bigcopy 经 .57（网段间 NAT 网关）中转 → .92 侧看到源 IP=.57，误导整条
+   侦查线（.57 的 ceph/sutao/claude-agent 生态全查了一遍，均无辜）。
+
+**取证失误三连（记入方法论）**：
+- **时区误读**：.92 系统时区 = UTC。ps 的 etime/lstart 被当作 +8 本地读，
+  把 22:58 误判成 15:09，平白多出 8 小时错误时间线。
+- **tar 恢复源端 mtime**：tar xf 默认恢复归档内文件的原始 mtime →
+  "分片时间线"全是 .96 的旧时间戳，不能当本地写入证据。
+- **NAT 网关追凶**：跨网段流量的源 IP 是网关不是发送者；定位发送者要看
+  端口号在跳板机 ss 表里的匹配（44246 两端吻合 = 铁证）。
+
+**处置（用户令：停掉+查一致性+修复）**：
+1. kill 跳板机 4026618/4026619（管道对）→ .92 侧 tar 749483 随流断死亡 ✓
+2. 一致性审计（deploy/archive/tmp_consistency_audit.sh 思路）：
+   a. .92 全 134 分片 header-vs-size 截断审计 → 仅 model-00031 截断
+   （3.54/4.83GB，kill 时正在写）；
+   b. .92 vs .96 逐文件尺寸对比（135 项）→ 仅 00031 不一致；
+   c. data_full128k 未被碰（bigcopy 未推进到）+ 尺寸全同 ✓
+3. 修复：.92←.96 直连内网单文件重拉（临时名→尺寸→header→md5 双侧一致
+   →原子 mv），10 秒完成（对照 bigcopy 经跳板机 14h 只走完 ~7 分片）。
+
+**后果与时间线**：训练停摆 22:47-05:01（~6.2h）；11/28 05:01+8 以完整臂
+环境四件套（GLM53_V10_MTP_ONLY=0 MTP_LORA=1 MTP_LORA_LR=1e-4
+H_QUEUE=…）+ V10_SKIP=30 + V10_LOAD_CP=cp30 重启；step 31≈05:18，
+cp100≈12:10（自动检查已排 12:20），step 500 ≈ 11/30 ~05:00。
+
+**遗留**：bigcopy 的启动会话身份待用户侧确认（另一 agent 会话或人工命令）；
+若迁移侧仍需重拷 data_full128k，请改用 .92←.96 直连 + rsync 增量（跳板机
+中转实测 9MB/s，直连 ~480MB/s，差 50 倍）。
+
+**追记（05:28 第四次崩 + 05:37 修复重发）**：V10_LOAD_CP 路径漏 `.pt` 扩展
+名——trainer L1143 用精确路径直接 torch.load，不补扩展名；此前两崩都死在
+fill（未走到 load_cp），此 bug 从未被触发。runbook 同漏，已补（本次提交）。
+教训：**resume 链路上的每个环节要到首次全链贯通才算验证过**——fill 修复
+掩盖了 load_cp 的独立缺陷。
+
+**续跑贯通确认（06:01+8）**：`CP restored: step=30 ← cp30_rank0.pt (loop
+resumes 31/500)` → `[hqueue] HIT win 73962` → `step 31/500 loss=4.3171
+(360.0s) gnorm=0.504`。360s/步符合预期；loss 与 cp30 末段不可直比（数据
+窗口已换，看带不看步）。cp100 ≈ 12:55-13:00 落地（自动检查排 13:05），
+step 500 ≈ 11/30 ~06:00。
+
+### 10.5.3 cp100 判读：配方问题确认，本臂（backbone-LoRA + 冻结 MTP）停训（2026-11-28 13:30）
+
+**三点对照**（gsm8k，50 prompts，seed 42，K=5，noise ±0.004）：
+
+| | vendor | cp30 | cp100 |
+|---|---|---|---|
+| K̄ | 4.3096 | 4.2560 | **3.8660** |
+| pos0 | 0.9002 | 0.9076 | 0.9058 |
+| pos1 | 0.7868 | 0.7818 | 0.7434 |
+| pos2 | 0.6591 | 0.6458 | 0.5520 |
+| pos3 | 0.5330 | 0.5156 | 0.3933 |
+| pos4 | 0.4305 | 0.4052 | 0.2714 |
+
+**诊断**：劣化速率加速（0→30 步 -0.0018/步 → 30→100 步 -0.0056/步，
+3 倍）；pos0 持平 + 深位单调劣化 = 链分歧指纹。~~机理：本臂冻结 MTP、只训
+backbone 6 个 LoRA 靶~~ **【2026-11-28 16:10 更正：此机理系误读 boot 行，
+作废】**——臂 A 实为 **LoRA-on-MTP**（V10.5 设计：backbone 与 MTP 基座
+全冻结，唯一可训面 = mtp.*.lora_A/B，trainer L640 `apply_lora(mtp,
+scope="mtp")`；缝合 delta 表证实动的张量全是 mtp.eh_proj）。原"主模型
+漂移"叙事不存在（backbone bit-exact）。cp100 数字真实，但机理归因应以
+**§11.6**（exposure bias + 窄域分布覆写通用先验）为基准重新评估：低秩
+约束未能豁免 §11.6 失效模式。训练 cacc 涨（0.533→0.635）与评测 K̄ 跌
+的反向 = 过拟合签名这一点不变。
+
+**处置**：判读表 <4.24 分支——停训不跑 500（训练容器 docker stop 保持）。
+serve_v105_cp100 探针后按协议收掉。~~建议方向：换 MTP_ONLY=1 全参 MTP 臂~~
+**【同上更正】**：换全参臂的建议基于已作废的漂移机理，且 §11.6 已定案
+全参 MTP（V10.1/V10.2）在窄域数据上同样崩。用户拍板：臂 B（全参 MTP +
+MOE_RECOMPUTE 内存补丁）保留跑到 **cp20 作廉价证伪实验**——若全参在
+gsm8k 也劣化，坐实"问题在数据/目标层（§11.6）不在训练面"；真正的修复
+方向按 §11.6 修复排序：on-policy 自生成 / 通用语料回放混训 / KL 锚定升级。
+
+**结果文件**：/data/v104/eval_results/dspark_result_glm53-mtp-v105cp100_
+gsm8k_prompt_20261128_051930.json（我们前缀）。
+
+### 10.5.4 臂 B 终局：h0 门 + 内存墙双杀，未获数据（2026-11-28 21:53+8 死亡，11-30 补账）
+
+**配置**（fill-clean 行自证，log L389-392）：`mode=native mtp-only+chain-ce`、
+`lora injected: 0 targets`、`trainable = MTP 480.5M/25t`（rank0 分片视角，
+×TP16 ≈ 7.4B 量级 = 全 MTP）、`frozen 1175`——§〇.5 表臂 B 行的运行时证据。
+env 四件套 = `MTP_ONLY=1 MTP_LORA=0 GROUPED=1 GROUPED_MM=0`（后两项必须
+成对，否则全参 MTP 撞 V10GroupedExpertsMM 冻结断言）+
+`V10_OUTPUT_DIR=saves_v104_armB_mtp`，vendor 起跑，LR(mtp)=1e-5。
+
+**当晚多轮尝试**（`logs/v104_train_96_mtp.log`；.92 时区 UTC 已 +8。文件
+出生 14:17:42+8，每次重发 `>` 截断保 inode——早期尝试的崩溃文本已失，
+仅存叙述）：
+- ~14:44+8 首发撞 GROUPED_MM 断言 → 14:44:50 补传重发（V10_ARM_A_ARCHIVE §四）
+- **15:04 / 15:30 两轮 OOM**（证据 = v10_layers.py L147-156 注释"the
+  11/28 15:04/15:30 OOMs"）→ 产出 **MOE_RECOMPUTE 补丁**：MTP MoE 分块
+  前向包 non-reentrant checkpoint，省 ~3-5GB/卡
+- 末次重发 → 数小时**无时间戳 boot+fill 段** → 21:24:30+8 首条时间戳
+  （config 行）→ 21:27:51 fill clean → 21:28:21 HCCL 预热 → 21:39:27
+  teacher 逐层流式 ON。（为何远慢于臂 A 首跑 ~30min 的 fill——未查，挂账）
+
+**死亡时序（末次尝试）**：
+
+1. **21:53:11 h0 质量门：main-head CE=9.6469**——健康带 ~2-4、坏带 ~11，
+   已处坏侧（臂 A 同门 1.3024 = 健康，对照 §10.5）；门提示 re-run
+   launch_ce_gate。
+2. **21:53:31-33 OOM 146.00 MiB**：rank 3/4/5/9/10/11/14/15 全中，每卡
+   59.04-59.33 GiB 已分配 / 61.27-61.28 GiB 容量、剩 70-83 MiB——
+   MOE_RECOMPUTE 补丁后仍差 146MiB（数量级内短缺，非结构性爆仓）。
+3. 21:53:39 rank15 exit 1 → SIGTERM 级联，21:53:45 torchrun 收场。
+
+**结果**：未完成 step 1（日志无任何 step 行）、无 CP、无 K̄——**证伪实验
+零数据**。调查进行中用户叫停（22:37+8 容器 glm53-train-v104 停止，exit
+137），全线暂停至今（2026-11-30 记）。
+
+**重启前必修（按死亡顺序，均未开工）**：
+1. ~~h0 门 9.6469 归因（未定，调查被打断）~~ **已破案（2026-11-30，臂 TV
+   假启动复现并定因）**：臂 B 日志 0 条 `[hqueue]` 行 = 教师走的是**进程内
+   流式前向**（`GLM53_V10_H_QUEUE` 未设 或 11-28 剥离后的代码），该路径
+   在 .92 从未验证、输出垃圾（臂 TV 假启动实测 h0=11.0314：GROUPED_MM=1、
+   无 MOE_RECOMPUTE 仍坏——原 ①② 嫌疑双双出局）。.92 唯一验证过的教师源
+   = hqueue 预 dumped h（臂 A 73 次 HIT、h0 0.86-1.30）。修复 = 回移
+   `_load_h_dump` + 发射带 `GLM53_V10_H_QUEUE`（§10.5.5）。**遗留**：进程
+   内流式教师为何坏（.95 run-18 时代通过 vs .92）未查；且 500 窗库存是
+   绝版——耗尽后任何 128k 训练必须先修它。
+2. 内存墙 146MiB：recompute 粒度放宽一档 / MTP 激活分块 / ALLOC_CONF 调整
+3. #27 共享专家 LoRA 零梯度的 TP16 插桩（若臂 B 复现需一并处理）
+
+### 10.5.5 臂 TV 重启：臂 A 复活 + TV 混合 loss（2026-11-30 10:28+8 发射）
+
+**决策链**（用户三裁决，10:18+8）：① 停评测容器腾卡（DSpark 5 轮已出清，
+vllm-dspark-eval-v104 已停，16 卡让位）② **cp30 续训**（K̄ 仅 −0.05 近持平，
+污染最小）③ **改 TV 混合 loss**（对齐 DSpark xpress 配方）。
+
+**发射前验证**：TV 臂代码（`_chain_ce_loss` 的 `GLM53_V10_TV_W` 分支 +
+`chunked_vocab_tv`）**从未在任何真实训练中执行过**（臂 A 时 TV_W=0，臂 B
+死在 step 1 前）——发射前跑 `tests/test_v10_v104.py` 全量 **10 passed**
+（含 `test_chain_tv_value`：MockModel 全 loss 路径 vs 手算参考，行对齐
+教师 t+k-1 vs draft t；`test_tv_reference_and_grad`：梯度流 + 恒等零）。
+
+**配置**（`deploy/launch_v104_train_95.sh`，容器 glm53-train-v104 内）：
+- 臂 A 四件套：`MTP_ONLY=0 MTP_LORA=1 MTP_LORA_LR=1e-4`（LR 续 1e-4，
+  Adam 对 loss 尺度不变、只认比例）
+- `GLM53_V10_TV_W=9.0`——旋钮语义 `L = Σ w_k·CE_k + tv_w·Σ w_k·TV_k`，
+  **tv_w=9 复刻 xpress ce:0.1/tv:0.9 的 1:9 比例**（CE 权重恒 1，比例才是
+  方向）；β=0.6 链式权重对 CE/TV 同施
+- 续训：`V10_LOAD_CP=/data/v104/saves_v104/cp30_rank{rank}.pt` +
+  `V10_SKIP=30`（数据游标对齐窗口 order[30]）
+- **产物隔离**：`V10_OUTPUT_DIR=saves_v104_armTV` + 新日志
+  `logs/v104_train_97_armTV.log`——臂 A 的 cp40-100 与全部旧日志零覆写
+- 预算：steps 31-500 = 470 步 × 357s ≈ **46.6h**；cp 每 10 步，**cp40 约
+  1h 后可评**（臂 A 教训：早期窗口就要看方向）
+
+**回归锚点**（判读用）：
+1. h0 门应 ≈ **0.8633**——同 cp30 权重 + 同窗口 order[30]，臂 A 续训
+   （11-27 21:57Z）实测值；显著偏离 = 教师路径坏，停
+2. step-1 TV ≈ 1 − accept_rate ≈ **0.3 量级**（训练侧 accept_rate 0.69-0.71
+   的倒数口径）；TV=0 或 >1 = loss 路径坏
+3. cacc（chain acc）起点应接续 cp30 水平（pos0 ~0.9），非从零爬
+
+**对照补强**：臂 A 的 cp40 存档（saves_v104/cp40）当时未评 K̄——臂 TV 的
+cp40 出来后可补评臂 A cp40 作严格单变量对照（同起点 cp30、同数据、
+唯一差 TV 项）。
+
+**假启动与修复（2026-11-30 10:28-11:11+8，教训入账）**：
+
+- 10:28 发射 → 10:53 **h0 门 CE=11.0314**（坏带 ≈ ln(V) 随机水平）；step
+  31 loss=17.33 / cce≈9-10 / cacc 2-4% / tv 0.81-0.87——教师前向输出
+  垃圾。11:03+8 手动止损（pkill；注意 pkill -f 会匹配自身命令行自杀，
+  需验证目标真死）。
+- **根因（决定性对照）**：臂 A 两次运行日志 73 条 `[hqueue] HIT`（h0
+  0.86/1.30 健康）vs 臂 B 与本次 **0 条**——四件套第 4 项
+  `GLM53_V10_H_QUEUE` 未设 + 11-28 代码剥离（`_load_h_dump` 被 strip，
+  教师只剩进程内流式前向——**该路径在 .92 从未验证、输出垃圾**；臂 B
+  的 h0 9.65 同源，MOE_RECOMPUTE / GROUPED_MM 嫌疑双双出局，见 §10.5.4
+  更正）。
+- **修复（重发前完成）**：① 从 `.orig_hqlog` 回移 `_load_h_dump` + 条件
+  教师块（补丁 `patches/restore_hqueue_1130.py`，备份 `.orig_1130strip`；
+  **MISS 从静默回退改为 raise**——inline 已知坏，响亮死好过悄悄烂）；
+  ② 库存覆盖：order[30:500] 470/470 全在（`coverage_check_1130.py`）；
+  ③ 真实文件集成：win 73962 → h=(131072,1,4096) bf16 std=1.10
+  （`integ_check_1130.py`）；④ 容器内 py_compile + 全量单测 10 passed
+  （宿主 python3.9 编不过 3.12 f-string 语法 = 假警报，容器 3.12 为正解）。
+  本地仓库同步镜像。假启动日志存档 `.falsestart1.log`（607 行）。
+- **战略注记**：500 窗 hqueue 库存 = 绝版（.96 dump serve 随旧机回收）；
+  本次耗尽 470 窗后，任何后续 128k 训练必须先修进程内流式教师。
+
+**重发验证（11:27-11:38+8，全部锚点命中）**：h0 门 **0.8633**（臂 A
+锚点分毫不差）；首窗 `[hqueue] HIT win 73962` 起每步累加；**step 31 的
+cce/cacc 与臂 A 续训逐位一致**（2.464/4.315/6.246/7.496/7.966；
+0.412/0.306/0.154/0.091/0.062——同权重同窗口同教师的决定性复现）；step
+32 起因 TV 梯度分岔（gnorm 0.504→0.898）符合单变量设计。loss 分解验证：
+4.316(CE) + 9×0.708(TV) = 10.683 ✓（ce:1/tv:9 计权生效）。步时
+356.8-359.1s ≈ 臂 A 357s（TV 计算近乎零开销）；alloc 3.4G resv 54.3G
+（+1.5G mlogits_all，无 OOM）。**tv 基线（修正预期）**：pos1 0.56 /
+pos5 0.93——cp30 稿-师重叠即此水平（Σmin(p,q)≈0.43），观察量是**趋势
+下降**而非绝对值 0.3。ETA：470 步 × 357s ≈ 46.6h（~12-02 10:00+8）；
+cp40 ≈ 12:25+8 落盘。
+
+**attempt2 OOM（11:45:54 崩，step 34 backward）与修复**：教师 logits
+全长缓存 `mlogits_all`（[S,1,V/tp] bf16 = **2.47 GiB**）与链图共存把预留
+顶到 61.27G 上限——step 34 backward 的 2.00 GiB 重计算分配失败
+（58.48G active / 778 MiB free，16 rank 全体 OOM 拆场；step 31-33 侥幸
+过线，臂 A 同批窗口峰值仅 52.8G）。**修复**：删全长缓存，教师侧改为与
+稿侧对称的**每 k 选行 output_layer 调用**（逐行 matmul 数学恒等，
+~625 行 × 5 次 head 调用开销可忽略；补丁 `patches/fix_tv_oom_1130.py`）。
+容器 py_compile + 单测 10 passed（含 `test_chain_tv_value` 全路径对拍）
+后 11:52:41+8 三发。attempt2 日志存档 `.attempt2_oom.log`（1168 行）。
+回归锚点不变：h0=0.8633、step 31 逐位复现臂 A、tv pos1≈0.56；另需盯
+**step 34（win 58423，上一崩溃点）平安通过**。
+
+**attempt3 OOM（12:27:26 崩，step 34 backward）与修复 #2**：同一签名
+（2.00 GiB 重计算分配失败，58.48G active）——`mlogits_all` 是前向临时量、
+backward 前已释放，第一刀没切中。真元凶：**TV 图为 min() 反向保存的
+fp32 全词表 softmax chunk**（p+q 双侧，~154MB/chunk × ~5 chunk × K=5 ≈
+**3.85 GiB** 死重；臂 A 无此项，同窗峰值 52.8G）。**修复 #2**：
+`chunked_vocab_tv` 改为**反向重计算**自定义 autograd.Function
+（`_TvRecomputeFn`，补丁 `fix_tv_oom2_1130.py`）——只存 bf16 分片输入
+（~23MB/k，缩小 ~160×），backward 里瞬态重建 chunk 数学（峰值
+~770MB/单 k，串行）；数学严格恒等（重计算从相同 bf16 输入建相同图），
+TP gather 按确定顺序在反向重放（mcore 激活重计算同纪律）。单测
+10 passed（含 value+grad 双对拍）后 12:37:54+8 四发。attempt3 日志存档
+`.attempt3_oom.log`。观察点：**step 33-34（两次崩溃窗）平安通过** +
+backward 后新稳态 resv（预期 ~53-54G）。附带观察：attempt3 的 step 32
+loss 10.3266 vs attempt2 的 10.3366——修复 #1 的选行 head 调用改变 GEMM
+分块顺序，bf16 末位噪声级差异，预期内。
+
+**attempt4 过关（13:25+8 关卡检查）**：step 31-35 全过零错误；**step 34
+（win 58423，两次崩溃点）通过**（loss=10.0568，resv 峰值 56.7G，余量
+4.5G——修复省下的空间正好容纳重计算峰）。**梯度铁证**：step 32/33 的
+loss 与 attempt3 逐位一致（10.3266/11.0359）——这两步权重含经
+`_TvRecomputeFn` 的更新，逐位一致 = 重计算梯度与原始图完全相同。
+稳态步时 356-359s（TV + 重计算 ≈ 0 开销），稳态 resv 52.8G（= 臂 A
+水平）。TV 臂正式进入长跑：470 步 ETA ~12-02 11:45+8，cp40 ~13:55+8。
+
+### 10.5.6 链信息定位实验（E1/E2/E3，cp100 触发，2026-11-30 立项）
+
+**用户问题**（2026-11-30 14:20+8）："为何信息会掉链？有办法确定性定位吗？"
+——背景：臂 TV 训练侧条件接受率 α（=1−tv）逐位悬崖，**pos2→pos3 断崖**
+（19 步均值 0.50/0.36/0.19/0.12/0.095，最差逐跳保留率 0.53 恰在 hop3）；
+用户裁决：**cp100 时（~19:50+8 落盘）暂停训练开展本实验**。
+
+**机理假说（待裁决，非结论）**：MTP 单层跳变无 backbone 深度重编码，
+h_prev 链状态表征逐跳复合劣化（pos1 吃 backbone h 之利，hop2 起输入已是
+错位用途状态）。教师（mref）第 k 位条件于完整真前缀；稿第 k 位条件于
+roll 对齐的金标 token + 自链状态。**训练对齐是 teacher-forced**——token
+通路已排除（崖纯出 h 链通路）。
+
+**实验设计**（`scripts/v10/v10_chain_diag.py`，16 卡 torchrun，确定性单变量
+交换：同窗口/同权重/同行集，仅 h_prev 不同；教师态来自 hqueue——dump 即
+教师 dec，无需 decoder 前向）：
+
+| 变体 | 第 k 跳 h_prev | 裁决 |
+|---|---|---|
+| V0 基线 | 链 d₁→d₂→…（训练几何，复现崖）| 参照系 |
+| **E1** V1 oracle | teacher h roll(k−1)（每行拿对齐教师态）| 崖消失→**状态通路损耗**（模块无罪）；崖仍在→**单层容量边界** |
+| **E2** V2 anchor | teacher h 不移位（锚点接地，**可部署**，EAGLE-3 风格）| 崖变平→部署级修复存在（V11 线索） |
+| **E3** | V0 的 cos(d_k, teacher h_k)/相对 L2 逐跳 | 几何定位最劣跳位，与 α 崖位对齐与否 |
+
+测量（每变体×每位，mask 行上）：a_greedy（top1 对齐，bench 式）、
+a_min（Σmin(p,q) fp32，tv 式）、cacc（对金标，训练日志连续性）。
+**内建确定性检验**：k=1 三变体同构（roll 0 = 恒等 = 锚点），a_min 必须
+逐位相等。权重：vendor 原始（结构问题去训练混杂；--cp LoRA 态留作后续）。
+
+**运行**（容器内、训练暂停窗口）：
+```bash
+cd /data/v104/glm-mtp-lora/scripts/v10 && \
+torchrun --nproc_per_node=16 v10_chain_diag.py \
+  --queue /mnt/cephfs/v104_hqueue --arrow $GLM53_V10_ARROW_DATA \
+  --wins 73962,11115,56669 \
+  --out /data/v104/glm-mtp-lora/logs/v10_chain_diag.json
+```
+（窗口 73962 = step31 契约锚；预计 ~15-20 min：fill ~10 min + 3 窗×5 跳×3 变体分钟级）
+
+**cp100 暂停协议**（20:04+8 定时回查执行）：
+1. 验证 cp100 落盘（16 文件）+ 健康快照（步数/tv 趋势随报告交付）
+2. 干净停训（既定 pkill 模式 + 死亡验证）
+3. 跑 v10_chain_diag.py，收 E1/E2/E3 裁决
+4. **从 cp100 续训**（V10_LOAD_CP=cp100、V10_SKIP=100，既定发射命令）——
+   步数零损失（检查点边界续跑）
+5. K̄ 评测仍为用户独立决策，不捆绑
+
+**判读矩阵**：
+- E1 平 + E2 平 → 崖 = 状态通路，且有部署级修复 → V11 立项线索
+- E1 平 + E2 不平 → 状态通路，但锚点信息不够深位用 → 考虑 β 或 K 砍尾
+- E1 不平 → 单层容量边界，训练/部署均无解 → serve K=2-3 + 台账记
+  "深位容量边界"（架构级：每跳重接地，超出 LoRA 范畴）
+
+**社区先例（2026-11-30 调研，判读时对照）**：
+- **SGLang PR #18564**（Step3.5 多层 MTP，2026-02）：`chain_mtp_hidden_states`
+  标志——chain（每步传自己的 hidden）仅 Step3.5 专属；**非链（每步吃目标
+  模型 hidden）是默认几何** = 本实验 V2 的直接先例，证明该几何可部署
+- **EAGLE-3**（arXiv:2503.01840）：对"深位稿丢失目标特征"的对策 = 放弃
+  特征预测 + 目标低/中/高三层 hidden 融合（concat 3k→k）+ training-time
+  test；至 6.5× 加速、较 EAGLE-2 +1.4×
+- **DFlash/DSpark**（DeepSpec）：目标多层 hidden + KV **注入 draft 每一层**
+  （强于 EAGLE-3 仅首层）+ 块内非因果并行——draft 成本与 K 无关；DSpark
+  = DeepSeek-V4 生产基线（MTP-1 后继，+60-85%）
+  （2026-11-30 15:30+8 用户裁决：此方向**不实验、不立项**，仅存引文——见 §10.5.7）
+- **llm-infra-atlas MTP 综述**：明确命名 "D>1 MTP 被误差累积拖垮"——与
+  本实验同题；DeepSeek 生产选 D=1（85-90% 单步接受、1.8×），**绕开深链**
+- **FastMTP 独立复现 arm A 现象**（hipfire bench 2026-05）：MTP 微调后
+  离线 argmax 一致性 +15.8pp 但**运行时接受率反降 10-15%**；归因含
+  "CE 平滑分布形状——argmax 涨而 max-prob 跌"——与臂 A（EAL 涨 K̄ 跌）
+  同病；其修复清单无 TV 项 → 臂 TV 的分布匹配轴未被社区试过
+- **vllm-ascend PR #6606**（2026-02）：接受率 serving 侧 bug（draft 的
+  remaining_moe_layers 扩展破坏路由，K>1 劣化）——K̄ 异常时 serving bug
+  也在嫌疑列表
+- Megatron-LM PR #3159：MTP per-token loss 归一化修复——与 β 权重同族
+
+### 10.5.7 改进路线图：怎么改（2026-11-30 15:30+8 立项）
+
+**用户问题**（15:23+8）："你分析了这么多，我们应该怎么改？"
+**裁决**（15:30+8）：**DSpark/并行 draft 不实验、不立项**——§10.5.6
+社区先例降级为纯引文；vllm-dspark-eval-v104 容器维持 stopped，不重启。
+
+**经济账（总前提）**：K̄ 敏感度——α₁ +0.05 → K̄ +0.05，α₅ +0.05 →
++0.0002；cp30 α 链（0.50/0.36/0.19/0.12/0.095）下 pos3/4/5 边际仅
+0.034/0.004/0.0004。**深位悬崖经济上近乎不重要，价值集中在 pos1-2**：
+改动目标不是"消灭 pos3-5 衰减"，是"pos1-2 推向 vendor 水平 + serving
+只吃有价值位置"。
+
+**第一层：无后悔项（不依赖今晚实验，即刻定）**：
+1. **serving K 上限 2-3（硬数据）**——pos3+ 边际收益 < 每步
+   draft+verify 延迟成本；DeepSeek-V3 生产 D=1 即此账的极端版。附带：
+   按 vllm-ascend PR #6606 模式排查 serving 侧 K>1 路由/状态污染
+   （K̄ 异常嫌疑未除）。
+2. **臂 TV 跑满 500 出分布匹配结论**——社区未试之轴（FastMTP 修复
+   清单无 TV 项）；pos1 tv bucket 0.593→0.492（隐含接受长 +13.7%）
+   已见效；cp500 对照 vendor 4.3096 / cp30 4.2560 / 臂A cp100 3.8660。
+3. **V11 规格冻结：非链锚定几何（=E2 之 V2）**——训练侧 chain loop
+   h_prev 改为每跳吃 teacher hidden（弃 d_{k-1} 链）；serving 走非链
+   MTP 标准路径（SGLang PR #18564：chain 是 Step3.5 专属，非链才是
+   社区默认）→ 训练几何 = 部署几何 = 社区默认，三边对齐。
+
+**第二层：今晚 E1/E2/E3 裁决分支（20:04+8 执行，协议见 §10.5.6）**：
+
+| E1 oracle（不可部署）| E2 anchor（可部署）| 改法 |
+|---|---|---|
+| 崖平 | 崖平 | **V11 立项：锚定几何 + TV 重训**（LoRA 量级、同 hqueue 存量）|
+| 崖平 | 崖在 | 状态通路但单点锚定不够：**先 β 调权 / K 砍尾**（零结构改动），仍不够则 V11 升级 **EAGLE-3 式融合**（draft 输入 concat teacher 低/中/高层特征 + d_k，需加融合投影小模块）|
+| 崖在 | — | 单层容量边界：锚定/融合同属"喂更好输入"族，均无意义；**深链关闭**——serve K=2-3，训练只保 pos1-2（TV），台账记"单层容量边界" |
+
+（判读矩阵与 §10.5.6 一致；本表 = 其"改法"侧展开。）
+
+**第三层**：并行 draft（DFlash/DSpark）原为架构级候选——**用户裁决
+不做**（本节头）。深位问题在 LoRA 范畴内以"serve K=2-3"收口。
+
+**不动清单**：backbone 冻结（LoRA 纪律）；hqueue 存量纪律（470 窗
+绝版不重灌）；K̄ 全量评测 = 用户独立决策（cp500 后单独做，不与诊断
+捆绑）；同事容器（glm-5.3-train / glm-5.3-train-mtp）不碰。
+
+**立项时状态**：臂 TV step 56/500 健康（357.7s/step、resv 56.7G、
+gnorm 0.9-1.4、零错误），cp100 预计 ~19:50+8 落盘，20:04 定时诊断。
+
+**hqueue 灾备抄本（2026-11-30 15:35+8 用户裁准"机器对机器、不走跳板机"；
+16:17:10+8 完成，校验全过）**：
+- 源 `/mnt/cephfs/v104_hqueue`（CephFS 10.100.1.93，500.4 GiB / 1008 条目，
+  绝版资产）；目的地 `/data/v104/hqueue_backup`（.92 本地 NVMe nvme1n1）。
+  宿主机 rsync 3.2.5，限速 256 MiB/s、实测 ~249 MiB/s，
+  15:42:53→16:17:10（34 min）；日志 `/data/v104/hqueue_backup_rsync.log`。
+- 校验（全过）：条目 1008/1008；`rsync -a --dry-run --itemize-changes`
+  零输出（全量 size+mtime 一致）；抽样 cmp ×3（h_row_000138 /
+  h_row_039810 / cmpl-896e3915973c4f57-0-9fced5ed）字节级一致；du -sb
+  差 64,528 B = 目录 inode 口径差（cephfs 目录 st_size 1008 B vs 本地
+  65,536 B），文件字节全对（rsync 记账 total size 537,395,583,568）。
+- 执行教训（入会话惯例）：两层 ssh 会剥嵌套 bash -c 的单引号（载荷错乱、
+  裸 rsync 秒退）；容器无 rsync、宿主机有——此后远端命令一律
+  "外层双引号 + .92 层单引号"扁平模式，不嵌套 bash -c 载荷。
+- 附注：文件双命名——`h_row_XXXXXX`（编号 ≤149824，疑按 data_full128k
+  窗号键）与 `cmpl-*`（.96 dump serve 代），来源待考。
+- 用途：纯灾备抄本；训练照读 CephFS 原件，抄本不参与任何运行路径。
+  （2026-11-30 21:15+8 增注：链诊断重试将把抄本作**只读**数据源
+  `--queue /data/v104/hqueue_backup`——灭 CephFS 16 路读盘 stagger 嫌
+  疑，见下条流水；不改"不参与训练路径"的约定。）
+
+**链诊断发射流水（2026-11-30 20:04-21:10+8，cp100 暂停窗口；五发四修
+一悬案）**：
+- cp100 协议执行：cp100 16/16 文件 19:53 落；20:06 SIGTERM 干净停训
+  （torchrun 4050305 级联，停于 step 101，零步损）；21:07 从 cp100 续训
+  （`scripts/v10/resume_train.sh`，V10_LOAD_CP=cp100 / V10_SKIP=100，
+  `/data/v104/launch_cp100_resume_1130.log`）。
+- 诊断五连发（`scripts/v10/run_diag.sh` 于 .92，torchrun 16 卡，
+  VENDOR 原始权重）：
+  1. 20:07 秒退 `No module named megatron`——launcher 缺
+     `PYTHONPATH=/data/v104/mcore0182-src`（照抄训练 launcher L132）✅修；
+  2. 20:08 秒退 `/mnt/weight2/GLM-5.3-Flash-BF16/config.json` 不存在——
+     .95 时代老默认值；`V10_VENDOR_DIR=/data/v104/vendor_bf16` 一并修
+     config.json 与权重目录 ✅修；
+  3. 20:10 秒退 `build_v10_model() got unexpected kw tp_rank`——诊断脚本
+     签名臆写；对照已验证骨架 v10_mtp_diag.py：build 收 tp_size 不收
+     tp_rank（rank 走 parallel_state），fill_model 才收 tp_rank ✅修；
+  4. 20:15 起跑、7.5min 后 OOM：mtp 前向 MoE dispatch 的 first-dim
+     gather 要 16GiB，卡上已占 48.9G（含白占 HBM 的冻结 decoder
+     ~37G/卡）。训练器从不犯此错——`_teacher_swap`（v10_trainer.py:243）
+     把 decoder 换出宿主机。诊断不跑 decoder（教师态来自 hqueue），
+     照抄单向换出 + empty_cache ✅修（教训：**镜像训练几何还得镜像内存
+     布局，训练器每处"为什么这么写"背后都有一具 OOM 尸体**）；
+  5. 20:42 起跑（decoder 换出生效、过了 OOM 点、进到第一窗测量
+     `=== win 73962 S=131072 masked=725 ===`）、21:03 死于
+     **HCCL EI0015**：mtp 前向内 `group.allreduce` 懒建新通信器，
+     `hcclCommInitRootInfoConfig` 报 parameter error，rank 1/2/3/10/14/15
+     连不上 root。❌悬案：建组参数与训练器逐字一致（已排除）、宿主内存
+     1005G 充裕（已排除）；剩余嫌疑 = 懒建通信器与换出时序竞态、CephFS
+     16 路读盘把 rank stagger 拉超时（h tensor ~1GB/rank/候选）。
+- 重试配方（三件套，已备好待用户选时机 cp110/cp200/cp500 后）：
+  ① `--queue /data/v104/hqueue_backup`（本地 NVMe 只读）；② decoder
+  换出**前**先 S=128 小窗 mtp 热身前向（本地 repo 已改 + py_compile 过，
+  逼全部懒建通信器在满模型状态出生）；③ `HCCL_CONNECT_TIMEOUT=7200`。
+- 执行教训（入会话惯例）：**单发大块 base64 推送不可靠**——11.7KB 文件
+  一次推送 md5 不符（+27 字节、中间被插料、头尾完好）；分块推送（每块
+  4000 字符 plain echo 追加 /tmp/xx.b64 → `base64 -d` → md5 两端核对）
+  三次全过，此后一律分块。另：grep -E 模式里的 `|` 在扁平命令里被 .92
+  shell 当管道拆——模式含 `|` 时用多 `-e`。
+
+**DIAG7 裁决（2026-11-30 23:49+8 收数，diag_exit=0；run-6/7 补记）**：
+- run-6（22:27 发射，三件套生效、过 EI0015）22:52 死于 **bomb 17 复现**：
+  mtp 前向内 MoE permute 请求 128 GiB（= 131072×16×topk×H×bf16，逐位
+  吻合）——vendor MTP 层给 MoE 喂整 S 未分片输入，mcore AllGather
+  dispatcher 契约是 SP 分片。训练器 run-18 时代撞过同一颗雷并以
+  `patch_mtp_moe_sp_shard()`（v10_trainer.py:715-723，实例级 shard+2048
+  行分块包装）拆除；诊断 build 后没装 → 撞雷。run-7（23:12）装上同款
+  包装（日志确认 1 层）后全程通过，3 窗 × 3 变体 × 5 跳 ~55 分钟。
+  **总教训：六发五修，每一修都是项目已付学费的已知炸弹的重新发现
+  （PYTHONPATH / VENDOR_DIR / tp_rank / decoder 换出 / MoE-SP 包装）——
+  诊断要镜像的不是训练几何，是训练器的全部运行时补丁栈。**
+- 结果（3 窗均值，vendor 原始权重，a_min=α）：
+  - V0 链：0.432/0.169/0.044/0.030/0.017（断崖复现，pos2→pos3 崩 -74%）
+  - V1 oracle：0.432/0.416/0.412/0.422/0.410（**全平，五跳总衰减 5%**）
+  - V2 anchor：0.432/**0.487**/0.173/0.101/0.085（pos2 全场最佳、超
+    oracle +17%；深跳恢复 3-5× 未全平）
+  - V0 cos(d_k, teacher h_k)：0.444/0.206/0.118/0.085/0.067（单调离
+    教师流形，最劣跳=跳 2，与 α 崖位对齐）
+  - k=1 三变体 a_min=0.395276… **逐位一致 PASS**；V0 崖形复现计划预期
+- **三裁决**：E1=**状态通路损耗（链漂移），模块无罪**——单层容量足够
+  （V1 每跳 ~41-43%）；E2=**可部署修复存在**——V2 pos2=0.487（比 V0
+  +189%；静态锚恰是 vendor no-roll 训练契约几何），深跳受静态锚陈旧度
+  限制；E3=**漂移从跳 1 即存在（cos 0.44）逐跳复利，最劣跳 2**。
+- 训练增益佐证（vendor α vs 训练 100 步 91-100 桶 α=1-tv）：α₁
+  0.432→0.572、α₂ 0.169→0.375（+122%）、α₃ 0.044→0.194、α₅
+  0.017→0.095——TV 臂全链起效。
+- 路线图落点（§10.5.7 矩阵，E1 平 + E2 部分平）：**V11 锚定几何立项
+  证据强化**（V2 pos2 为全表最佳数）；β 重排/K 截断为浅改先手；
+  EAGLE-3 融合为深改后手。
+- 窗口超支记录（如实）：用户批 ~25 分钟，实际 cp110 暂停 22:26→00:00
+  约 100 分钟（run-6 学费 25 分 + run-7 全程 55 分 + 排障）。
+- 产物：`/data/v104/glm-mtp-lora/logs/v10_chain_diag.json`（逐窗逐变体
+  全量指标）+ run log 同目录 `v10_chain_diag_run.log`。
+
+**step-120 重窗 OOM 事故（2026-12-01 凌晨，两次确定性复现；待用户晨间
+裁决）**：
+- 01:04+8 第一次：cp110 续跑（23:50 发射）至 step 120 backward，
+  边际 OOM（active 58.34G + 1 GiB recompute 失败，805 MiB free，
+  碎片后）。**cp120 未存（0 文件）**，最后完好 = cp110（16/16），
+  损失 steps 111-119（~54 min）。resv 轨迹：111/112=48.1/52.1G →
+  **113 起 pinned 58.0G**（win 106423 masked=2,418 是当时最重窗）→
+  120 撞顶。
+- 02:18 原样续跑（零改动零混淆）→ **03:29 第二次死于同一 step 120 同
+  一窗口**（win 125187）→ **系统性窗口超限，非边际抖动**。
+- **根因普查（决策关键数据）**：win 125187 masked=**8,752 行**
+  （6.68% of window）= 平均窗（676）的 13×。全池（hqueue ~500 唯一
+  窗，h_row 计数 1000 含 .lock 重复）：>8,000 行 ×1、>5,000 ×4
+  （125187/27166/107932/142799）、>3,000 ×~12；中位数 337、
+  均值 ~607。step-113 的 2,418 行窗即已把 resv 推至 58.0G 平台
+  （分配器高水位不回落），8,752 行窗的链图（5 跳 × n 行 × 全词表
+  CE/TV）≈ 需 74G ≫ 61.27G——**物理装不下**。
+- 影响面：剩余 ~390 步的确定性采样序列里大部分重窗未抽——
+  **不改则还会撞 5-10 次**，每次损失 9 步重放（cp120 永远存不上）。
+- 候选修复（**均等用户批**，凌晨不动手术、GPU 空转至指示）：
+  ① 拉黑重窗（数据清洗口径：6.7σ 离群）——但池 slack 仅 4-8
+    （504-508 总 vs 500 步），拉黑 4-5 个致命窗贴 slack 上限，
+    3,000-4,000 级仍边际；② **行数封顶**（chain 损失内 sel 加
+    ≤~2,048 行确定性子采样；内存永久有界、无池耗尽风险、零序列
+    改动；代价 = 重窗内数学变为行子集，窗口贡献被重新均衡化——
+    推荐项）；③ 进程级 allocator/碎片 env（治标，8,752 行仍装不下）。
+- GPU 状态：03:29 起空转，等晨间裁决。steps 117-118 的好数
+  （tv pos1 0.334/0.276、cacc pos3 0.411/0.366）已在上面流水入账。
+
+**step-120 修复定论（2026-12-01 09:15+8，用户裁决 = chunked 损失）**：
+- 用户方向：不做行数封顶（丢行），改 **chunked TV/CE**——借
+  `_TvRecomputeFn` 房模式（自定义 autograd.Function 重算，不用
+  torch.utils.checkpoint——NPU HCCL 重算毒化梯度，房规）。
+- 实现（md5 diag 791821e3 / trainer ca850085，.92 已核对）：
+  - `v10_diag.py` 新增 `_HeadCeTvRecomputeFn` + `head_ce_tv_recompute`：
+    （output_layer + chunked CE + TV）整块 recompute-in-backward，前向
+    只存每块 bf16 输入（~50MB/2048 行块），backward 逐块重算（瞬态
+    ~2.5G/块）。TV 侧复用 `_tv_value`（不再嵌套 _TvRecomputeFn）。
+  - `v10_trainer.py` row_sel 重窗分支：`GLM53_V10_LOSS_ROWS=2048`
+    （默认开，`GLM53_V10_LOSS_CHUNK=0` 可关做 A/B）。>2048 行的窗按
+    2048 行分块，块均值按行数加权重组 = 全行 masked-mean（数学恒等，
+    仅 fp 求和序不同）；≤2048 行走逐位不变快路径。
+- **三级验证全过（09:15 定论）**：
+  1. 快路径回归：step 111 loss=6.5927 / step 112 = 9.9531，与前两次
+     重放精确一致（cce/cacc/tv 全序列逐位同）；
+  2. 重路径数学：step 113（win 106423，2,418 行首走重路径）loss=
+     9.8419 与上次精确一致，resv 58.0→**52.1G**（CE 图不再保留，
+     -6G 与预测吻合），fwdbwd 零减速；
+  3. 怪物窗攻克：step 120（win 125187，8,752 行，两次 OOM 死亡点）
+     **359.1s 正常步时、resv 54.0G（死亡点 58.34G，余量 7G）、
+     cp120 首次落盘 16/16**。
+- 全池 ~12 个重窗（>3,000 行）自此免疫；显存峰值从 ∝行数（74G 爆）
+  变为有界 ~54-55G。
+- 训练恢复长跑：step 121 @09:10+8 起算，379 步 × ~358s → cp500
+  ETA **12-02 深夜 ~23:00**。confound 旗：无（数学恒等 + 回归精确）。
+
+
+### 10.5 128k 时代基线档案（2026-11-27 补账——.96→.92 交接暴露的记录空档）
+
+**背景**：§10.1-10.4 是短序列时代（S≤1024，步时 40-75s）——与 128k 全长
+时代不可混用。128k 时代的可查记录此前散落在启动脚本注释与会话记忆中
+（用户抽查"账本怎么查"暴露此空档，本节 = 补账）。
+
+**.96 v104 配置（MTP-LoRA，短命最后一跑）的锚点：**
+- step-1 cce = **3.523**；cacc 队列（K=1-5）= **0.331 / 0.156 / 0.089 / 0.064 / 0.052**
+- GRAD AUDIT：lora-grads=12 / mtp-grads=0 / frozen-with-grad=0
+- hqueue HIT：step1 **37542** / step2 **98875**（h_row 文件名即窗口 id）
+- run-17（pre-streaming）：teacher fwd 100-120 min（记录于启动脚本注释）
+- **.96 的 128k 步时墙钟 = 从未入账（空档本体）**；"~1.7h/步"是 DSA 刀后
+  的估计值，不是测量值
+
+**.92 v104+V11 首跑（2026-11-27 16:24 起跑）= 首个完整入账的 128k 跑：**
+- **step-1 墙钟 = 359.3s（16:54:07 落地）**；step2=357.3s、step3=357.0s——稳态 **~357s/步，
+  500 步 ≈ 2.07 天**。**修正：早前"~1.7h/步"系未测量的估计值，实际快 17×**
+  （教训：估计值入账必须标注"估"，见上空档说明）
+- **金丝雀（step1 对 .96 step1，同窗口 HIT 37542）**：cacc =
+  0.331/0.157/0.092/0.065/0.051 vs 锚点 0.331/0.156/0.089/0.064/0.052——
+  **±0.003 逐位级吻合，V11 容差在链精度层面不可见 ✓**；cce K1 = 3.323（漂移
+  -5.7%，链精度无感）；loss 5.539→4.446→3.941、K1 cacc 0.331→0.634（训练在学）
+- hqueue HIT 连击：37542 / 98875 / 41322 / 62173（4/4）
+- h0 质量门 CE = 1.3024（健康带 ~2-4 ✓，含全部 V11 MoE 层）
+- 17:03-17:07 半失联事件：sshd 用户态饿死（ping 活/22 端口开/会话完不成），
+  采样器黑匣子显示 AICore 全程 86-97% 未断档——训练无损穿越；现场 = step3 尾
+  重相位 + cephfs 回调风暴（journal hdcdrv_* suppressed）
+- 16:50 起画像：AICore 16 卡 96-97%（半失联窗口内 86-89，60s 周期振荡 =
+  步内相位律动）；fwdbwd=354.2s 占 99%（opt=2.77s）——**近纯计算态，#26 候选⑦
+  成立（发射风暴已不构成瓶颈）**
+- **观测债（仍未修）**：`ph[dec=0.0 mtp=0.0 ce=0.0s]` 相位计时器在真实路径死
+  ——354s 的 fwdbwd 无法内部分解；py-spy 已可装（pip 通），下次巡检抓栈
+
+**18:13 稳态巡检（step12-14，含 #26 相位答案）：**
+- 步时 356.7/357.8/358.7s（±1.5% 带内），gnorm 0.37-0.77 健康，HIT 连击至 15
+- **py-spy 抓栈（1316=弹性启动器，1338=rank0 worker）——fwdbwd 内部分解答案**：
+  栈顶 = `mcore CheckpointFunction.backward (tensor_parallel/random.py:621)` →
+  `MultiTokenPredictionLayer._checkpointed_forward`（**MTP 层有专属 checkpoint
+  包装**）→ TransformerLayer → V10DSAAttention → torch.utils.checkpoint（DSA 块
+  内**第二层嵌套**）→ `_dsa_sparse_chunk` → `_IdxSelGatherKV.forward`——
+  **354s 主体 = MTP 层重算中的 DSA 分块链**（#26 候选③ 的 attn 切块实锤），
+  重算跑在 autograd 工作线程（非主线程）
+- **AICore 振荡周期裁决（145 样本 / 72min 分析）**：27/145 行 avg<50%，间隔
+  308-339s ≈ **步节奏——低倾角 = 每步一次的 cephfs/hqueue IO 等待**（#26 候选⑥
+  实锤为残余非算力时间）；ts+801-1171 密集簇 = 17:03-17:07 半失联事件本体
+  （AICore 归零 = 数据断供，与 sshd 饿死同源相互印证）；其余 81% 时间全卡
+  96-97% 纯算力。**#26 结论：候选⑦（纯计算=健康态）+ ⑥（IO 倾角）双成立，
+  KDA ①不再是当前瓶颈**
+- cacc K1 = 0.36-0.52 波动（§10.2 采样方差带内，看带不看步）
+
+**规则（立此存照）**：以后每个 run 的 step-1 完成时，墙钟 + 金丝雀 +
+HIT 数必须当场写入本节；机器交接不带走账本，只带走口说无凭的数字。
 
 ## 十一、serving 评测裁决：训练负向迁移 + 根因 + 修复方向（2026-11-22）
 

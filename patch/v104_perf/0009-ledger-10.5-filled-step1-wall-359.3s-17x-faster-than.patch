@@ -1,0 +1,51 @@
+From cc9bc82d98b79f3472378ad9d4b0e4f156d58e30 Mon Sep 17 00:00:00 2001
+From: EDY <edy@glm-work.local>
+Date: Fri, 27 Nov 2026 17:11:12 +0800
+Subject: [PATCH 09/10] =?UTF-8?q?ledger=20=C2=A710.5=20filled:=20step1=20w?=
+ =?UTF-8?q?all=20359.3s=20(17x=20faster=20than=20the=20unmeasured=201.7h?=
+ =?UTF-8?q?=20estimate),=20canary=20cacc=20bitwise-class=20match=20vs=20.9?=
+ =?UTF-8?q?6=20(=C2=B10.003),=204/4=20hqueue=20HITs,=20semi-unreachable=20?=
+ =?UTF-8?q?event=20survived=20(AICore=20never=20zero),=20fwdbwd=3D99%=20ne?=
+ =?UTF-8?q?ar-pure-compute=20state?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ docs/V10_TRAIN.md | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/docs/V10_TRAIN.md b/docs/V10_TRAIN.md
+index 07080e7..4e38573 100644
+--- a/docs/V10_TRAIN.md
++++ b/docs/V10_TRAIN.md
+@@ -507,10 +507,23 @@ B=1 时每步 = 一个样本；cmb 混合医疗/代码/推理文本，单样本
+   的估计值，不是测量值
+ 
+ **.92 v104+V11 首跑（2026-11-27 16:24 起跑）= 首个完整入账的 128k 跑：**
+-- step-1 墙钟：待填（18:13 巡检）→ `wall(step1) = ____`
+-- 金丝雀核对：cce vs 3.523 / cacc vs 上列 / GRAD AUDIT → `____`
++- **step-1 墙钟 = 359.3s（16:54:07 落地）**；step2=357.3s、step3=357.0s——稳态 **~357s/步，
++  500 步 ≈ 2.07 天**。**修正：早前"~1.7h/步"系未测量的估计值，实际快 17×**
++  （教训：估计值入账必须标注"估"，见上空档说明）
++- **金丝雀（step1 对 .96 step1，同窗口 HIT 37542）**：cacc =
++  0.331/0.157/0.092/0.065/0.051 vs 锚点 0.331/0.156/0.089/0.064/0.052——
++  **±0.003 逐位级吻合，V11 容差在链精度层面不可见 ✓**；cce K1 = 3.323（漂移
++  -5.7%，链精度无感）；loss 5.539→4.446→3.941、K1 cacc 0.331→0.634（训练在学）
++- hqueue HIT 连击：37542 / 98875 / 41322 / 62173（4/4）
+ - h0 质量门 CE = 1.3024（健康带 ~2-4 ✓，含全部 V11 MoE 层）
+-- 16:50 画像：AICore 96%（卡1）/ worker CPU 113%（刀前 143% + 1-5%）
++- 17:03-17:07 半失联事件：sshd 用户态饿死（ping 活/22 端口开/会话完不成），
++  采样器黑匣子显示 AICore 全程 86-97% 未断档——训练无损穿越；现场 = step3 尾
++  重相位 + cephfs 回调风暴（journal hdcdrv_* suppressed）
++- 16:50 起画像：AICore 16 卡 96-97%（半失联窗口内 86-89，60s 周期振荡 =
++  步内相位律动）；fwdbwd=354.2s 占 99%（opt=2.77s）——**近纯计算态，#26 候选⑦
++  成立（发射风暴已不构成瓶颈）**
++- **观测债（仍未修）**：`ph[dec=0.0 mtp=0.0 ce=0.0s]` 相位计时器在真实路径死
++  ——354s 的 fwdbwd 无法内部分解；py-spy 已可装（pip 通），下次巡检抓栈
+ 
+ **规则（立此存照）**：以后每个 run 的 step-1 完成时，墙钟 + 金丝雀 +
+ HIT 数必须当场写入本节；机器交接不带走账本，只带走口说无凭的数字。
+-- 
+2.56.0.windows.4
+

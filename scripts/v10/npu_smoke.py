@@ -45,6 +45,13 @@ def main():
     ap.add_argument("--layers", type=int, default=4)
     args = ap.parse_args()
 
+    # mcore's CheckpointFunction (recompute path) tracks RNG state via
+    # torch.cuda.random.get_rng_state — route to NPU (same shim the trainer
+    # applies at v10_trainer.py:418; without it the recompute forward dies
+    # with "Torch not compiled with CUDA enabled")
+    from launch_ce_gate import npu_shim  # noqa: E402
+    npu_shim()
+
     vc = vendor_config()
     # 4 layers = kda-dense ×3 (layers 0-2) + dsa-moe (layer 3) — exercises all
     # four module families at REAL dims in one truncation
